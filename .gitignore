@@ -1,0 +1,22 @@
+# Local toolchains & release staging
+/.tools/
+/dist/
+
+# Android build caches
+/wgx/android/.gradle/
+/wgx/android/.kotlin/
+/wgx/android/.idea/
+/wgx/android/build/
+/wgx/android/app/build/
+/wgx/android/local.properties
+*.iml
+*.jks
+*.keystore
+
+# Runtime state & private credentials
+state.json
+client.json
+*.key
+*.pem
+*.pfx
+*.p12

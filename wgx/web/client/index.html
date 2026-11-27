@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WGX 客户端控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="login-view" class="login-wrap hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-badge">WGX</div>
+        <div>
+          <h1>WGX 客户端控制台</h1>
+          <p class="muted">本地安全控制面板 (127.0.0.1)</p>
+        </div>
+      </div>
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>本地访问令牌 (UI Token)</span>
+          <input id="login-token" type="password" autocomplete="current-password" placeholder="粘贴令牌，或从系统托盘直接打开" required>
+        </label>
+        <div id="login-error" class="alert alert-err hidden"></div>
+        <button type="submit" class="btn btn-primary btn-lg">登录控制台</button>
+      </form>
+      <p class="hint">可通过托盘右键「打开控制台」自动登录，或运行 <code>wgx-client.exe status</code> 查看令牌。</p>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-badge">WGX</div>
+        <div>
+          <div class="topbar-title">WGX 客户端控制台</div>
+          <div class="topbar-sub" id="top-subtitle">加载中...</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="conn-pill" class="pill pill-muted">已断开</span>
+        <button id="refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+        <button id="logout-btn" class="btn btn-ghost" type="button">锁定</button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <nav class="sidebar" aria-label="客户端导航">
+        <button class="nav-item active" data-tab="main" type="button">1. 连接主控</button>
+        <button class="nav-item" data-tab="routing" type="button">2. 分流规则</button>
+        <button class="nav-item" data-tab="diag" type="button">3. 诊断工具</button>
+      </nav>
+
+      <main class="content">
+        <div id="toast-box" class="toast hidden"></div>
+
+        <!-- Tab 1: Connection Control -->
+        <section id="tab-main" class="tab-panel active">
+          <div class="hero-card">
+            <div>
+              <div class="stat-label">当前隧道状态</div>
+              <div class="hero-state" id="hero-state-text">已断开</div>
+              <div class="muted" id="hero-sub">请先导入服务端生成的 wgx:// 配对码</div>
+            </div>
+            <div class="actions">
+              <button id="connect-btn" class="btn btn-primary btn-xl" type="button">一键连接</button>
+              <button id="disconnect-btn" class="btn btn-danger btn-xl hidden" type="button">断开连接</button>
+            </div>
+          </div>
+
+          <div id="safe-alert" class="alert alert-warn hidden"></div>
+
+          <div class="cards-grid">
+            <div class="stat-card">
+              <div class="stat-label">当前协商 UDP 端口</div>
+              <div class="stat-value" id="st-port">--</div>
+              <div class="stat-sub" id="st-epoch">Epoch --</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">最近 WireGuard 握手</div>
+              <div class="stat-value" id="st-hs">从未</div>
+              <div class="stat-sub" id="st-lookup">443 取号: --</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">实时速率 (↓ / ↑)</div>
+              <div class="stat-value" id="st-rate">0 KB/s</div>
+              <div class="stat-sub" id="st-bytes">累计 RX 0 B / TX 0 B</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">安全策略与代理</div>
+              <div class="stat-value" id="st-mode-label">exclude_lan</div>
+              <div class="stat-sub" id="st-safe-badge">Safe Connect: 开启</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>导入统一配对码 (<code>wgx://v1/...</code>)</h3>
+            <form id="import-form" class="stack">
+              <textarea id="import-uri-input" rows="3" placeholder="将服务端生成的 wgx://v1/... 字符串粘贴到这里" required></textarea>
+              <div class="actions">
+                <button type="submit" class="btn btn-primary">导入并保存配置</button>
+              </div>
+            </form>
+            <div class="kv-grid top-gap" id="profile-summary"></div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Split Tunneling -->
+        <section id="tab-routing" class="tab-panel">
+          <div class="section-head">
+            <h2>分流规则与本地代理</h2>
+          </div>
+
+          <form id="routing-form" class="stack">
+            <div class="panel">
+              <h3>分流模式选择</h3>
+              <div class="mode-grid">
+                <label class="mode-card">
+                  <input type="radio" name="routeMode" value="exclude_lan" checked>
+                  <div>
+                    <strong>排除局域网 (exclude_lan，推荐)</strong>
+                    <div class="hint">自动放行 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 等私有段，保留 VPN 内网段入隧道；公网流量全走隧道。</div>
+                  </div>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="routeMode" value="global">
+                  <div>
+                    <strong>全局全代理 (global，含局域网)</strong>
+                    <div class="hint">接管所有 0.0.0.0/0 流量，仅动态豁免服务端公网 /32 物理路由，适合不信任的公共 Wi-Fi。</div>
+                  </div>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="routeMode" value="custom">
+                  <div>
+                    <strong>自定义规则 (custom)</strong>
+                    <div class="hint">按 IP/CIDR + 域名精确分流（支持仅规则直连 bypass，或仅规则走代理 only）。</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h3>自定义规则编辑器（模式选为 custom 时生效）</h3>
+              <div class="row-2">
+                <label class="field">
+                  <span>匹配语义</span>
+                  <select id="rt-custom-mode">
+                    <option value="bypass">白名单直连（以下规则直连物理网络，其余全部走代理）</option>
+                    <option value="only">黑名单代理（仅以下规则走代理，其余全部直连）</option>
+                  </select>
+                </label>
+                <label class="check-label align-end">
+                  <input id="rt-custom-exclude-lan" type="checkbox" checked>
+                  在“白名单直连”模式下同时自动排除私有局域网段
+                </label>
+              </div>
+
+              <div class="actions top-gap">
+                <span class="muted">快捷模板：</span>
+                <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="cn">追加常见局域网/国内域名后缀</button>
+                <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="ai">追加 AI 常用域名 (仅代理模板)</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="preview-routes-btn">预览生效 CIDR</button>
+              </div>
+
+              <div class="row-2 top-gap">
+                <label class="field">
+                  <span>IP / CIDR 列表（每行或逗号分隔，支持 <code>#</code> 注释）</span>
+                  <textarea id="rt-cidrs" rows="5" placeholder="# 示例&#10;192.168.50.0/24&#10;8.8.8.8/32"></textarea>
+                </label>
+                <label class="field">
+                  <span>域名规则（支持精确域名、<code>*.example.com</code>、<code>.cn</code>）</span>
+                  <textarea id="rt-domains" rows="5" placeholder="# 示例&#10;.cn&#10;*.openai.com&#10;claude.ai"></textarea>
+                </label>
+              </div>
+              <div id="route-preview-box" class="logs-box hidden top-gap" style="max-height:140px"></div>
+            </div>
+
+            <div class="panel">
+              <h3>防断网安全开关与本地混合代理</h3>
+              <div class="row-3">
+                <label class="check-label">
+                  <input id="rt-safe-connect" type="checkbox" checked>
+                  开启 Safe Connect 握手预检（防切全局时全网断开）
+                </label>
+                <label class="field">
+                  <span>握手预检超时 (秒)</span>
+                  <input id="rt-safe-timeout" type="number" min="1" max="30" value="5">
+                </label>
+                <label class="check-label">
+                  <input id="rt-killswitch" type="checkbox">
+                  Global 模式下启用 WFP 严格防泄漏 Kill-Switch
+                </label>
+              </div>
+
+              <hr class="sep">
+              <div class="row-3">
+                <label class="check-label">
+                  <input id="rt-dns-enabled" type="checkbox" checked>
+                  自定义域名时启用本地 DNS 分流器
+                </label>
+                <label class="field">
+                  <span>DNS 分流器监听地址</span>
+                  <input id="rt-dns-listen" type="text" value="127.0.0.53:53">
+                </label>
+                <label class="field">
+                  <span>直连上游 DNS</span>
+                  <input id="rt-direct-dns" type="text" value="223.5.5.5:53">
+                </label>
+              </div>
+
+              <hr class="sep">
+              <div class="row-3">
+                <label class="check-label">
+                  <input id="rt-localproxy-enabled" type="checkbox">
+                  启用可选本地 SOCKS5 / HTTP 混合代理
+                </label>
+                <label class="field">
+                  <span>本地代理监听地址</span>
+                  <input id="rt-localproxy-addr" type="text" value="127.0.0.1:10808">
+                </label>
+                <label class="field">
+                  <span>代理默认出口</span>
+                  <select id="rt-localproxy-mode">
+                    <option value="auto">auto (按上方分流规则自动匹配)</option>
+                    <option value="tunnel">tunnel (强制经隧道逻辑分流)</option>
+                    <option value="direct">direct (强制直连)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="actions">
+              <button type="submit" class="btn btn-primary btn-lg">保存并热应用规则</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Tab 3: Diagnostics -->
+        <section id="tab-diag" class="tab-panel">
+          <div class="section-head">
+            <h2>网络诊断与应急恢复</h2>
+            <div class="actions">
+              <button id="export-diag-btn" class="btn btn-primary" type="button">一键导出脱敏诊断包 (JSON)</button>
+              <button id="emergency-recover-btn" class="btn btn-danger" type="button">一键撤销所有路由恢复物理网络</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>物理默认网关与动态路由状态</h3>
+            <div class="kv-grid" id="diag-gateway-kv"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>当前实际下发路由 (<span id="diag-route-count">0</span> 条)</h3>
+            </div>
+            <div id="diag-routes" class="tag-list"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>实时运行日志</h3>
+              <button id="refresh-logs-btn" class="btn btn-ghost" type="button">刷新日志</button>
+            </div>
+            <div id="logs-box" class="logs-box"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

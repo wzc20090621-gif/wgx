@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WGX 服务端控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="login-view" class="login-wrap hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-badge">WGX</div>
+        <div>
+          <h1>WGX 服务端控制台</h1>
+          <p class="muted">本地安全管理界面 (127.0.0.1)</p>
+        </div>
+      </div>
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>管理员访问令牌 (Admin Token)</span>
+          <input id="login-token" type="password" autocomplete="current-password" placeholder="粘贴服务端启动时输出的 Token" required>
+        </label>
+        <div id="login-error" class="alert alert-err hidden"></div>
+        <button type="submit" class="btn btn-primary btn-lg">登录控制台</button>
+      </form>
+      <p class="hint">可在服务器命令行运行 <code>wgx-server.exe status</code> 查看当前令牌。</p>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-badge">WGX</div>
+        <div>
+          <div class="topbar-title">WGX 服务端控制台</div>
+          <div class="topbar-sub" id="top-subtitle">加载中...</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="live-pill" class="pill pill-ok">运行中</span>
+        <button id="refresh-btn" class="btn btn-ghost" type="button">立即刷新</button>
+        <button id="logout-btn" class="btn btn-ghost" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <nav class="sidebar" aria-label="主导航">
+        <button class="nav-item active" data-tab="overview" type="button">1. 运行概览</button>
+        <button class="nav-item" data-tab="peers" type="button">2. 设备管理</button>
+        <button class="nav-item" data-tab="tls" type="button">3. 证书中心</button>
+        <button class="nav-item" data-tab="settings" type="button">4. 端口与安全</button>
+      </nav>
+
+      <main class="content">
+        <div id="toast-box" class="toast hidden"></div>
+
+        <!-- Tab 1: Overview -->
+        <section id="tab-overview" class="tab-panel active">
+          <div class="section-head">
+            <h2>运行概览</h2>
+            <div class="actions">
+              <button id="force-rotate-btn" class="btn btn-warn" type="button">一键强制轮换 UDP 端口</button>
+            </div>
+          </div>
+
+          <div class="cards-grid">
+            <div class="stat-card">
+              <div class="stat-label">当前活跃 UDP 端口</div>
+              <div class="stat-value" id="ov-port">--</div>
+              <div class="stat-sub" id="ov-epoch">Epoch --</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">443/HTTPS 会合点</div>
+              <div class="stat-value" id="ov-rv-addr">--</div>
+              <div class="stat-sub" id="ov-tls-mode">TLS: --</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">在线设备 / 已启用</div>
+              <div class="stat-value" id="ov-peers">--</div>
+              <div class="stat-sub" id="ov-traffic">流量 RX -- / TX --</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">WireGuardNT 驱动状态</div>
+              <div class="stat-value" id="ov-tunnel-state">--</div>
+              <div class="stat-sub" id="ov-netnat">NetNat: --</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>服务详情</h3>
+            <div class="kv-grid" id="ov-details"></div>
+            <div class="actions top-gap">
+              <button id="ensure-netnat-btn" class="btn btn-ghost" type="button">检测 / 配置 NetNat</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>24 小时失效端口黑名单</h3>
+              <span class="muted" id="ov-blocked-summary"></span>
+            </div>
+            <div id="ov-badports" class="tag-list"></div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Peers -->
+        <section id="tab-peers" class="tab-panel">
+          <div class="section-head">
+            <h2>设备管理</h2>
+          </div>
+
+          <div class="panel">
+            <h3>一键新建设备</h3>
+            <form id="add-peer-form" class="inline-form">
+              <input id="peer-name-input" type="text" placeholder="设备名称，例如：my-laptop 或 phone-1" required>
+              <label class="check-label">
+                <input id="peer-psk-check" type="checkbox" checked>
+                启用 PresharedKey (推荐)
+              </label>
+              <button type="submit" class="btn btn-primary">创建并生成配对码</button>
+            </form>
+            <p class="hint">创建后自动分配下一可用内网 IP 与 X25519 密钥，并同步写入 WireGuardNT 与 <code>state.json</code>。</p>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>已登记设备列表</h3>
+              <span class="muted" id="peers-count">0 台设备</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备名称</th>
+                    <th>隧道 IP</th>
+                    <th>状态 / 最近握手</th>
+                    <th>累计流量</th>
+                    <th>安全状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="peers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: TLS -->
+        <section id="tab-tls" class="tab-panel">
+          <div class="section-head">
+            <h2>证书中心 (支持毫秒级热切换，不断 UDP 隧道)</h2>
+          </div>
+
+          <div class="panel">
+            <h3>当前证书状态</h3>
+            <div class="kv-grid" id="tls-current-info"></div>
+          </div>
+
+          <div class="tls-grid">
+            <div class="panel">
+              <h3>模式 A：一键自签证书 (self_signed)</h3>
+              <p class="hint">无需域名，客户端通过 SPKI 指纹 Pinning 校验，手机/PC 免装根证书。</p>
+              <form id="tls-self-form" class="stack">
+                <label class="field">
+                  <span>写入证书 SAN 的 IP 或域名（逗号或换行分隔，留空自动使用公网地址）</span>
+                  <textarea id="tls-self-hosts" rows="2" placeholder="203.0.113.10, 127.0.0.1"></textarea>
+                </label>
+                <button type="submit" class="btn btn-primary">生成并热切换为自签证书</button>
+              </form>
+            </div>
+
+            <div class="panel">
+              <h3>模式 B：导入已有证书 (imported)</h3>
+              <p class="hint">支持上传或粘贴 PEM (<code>.crt</code> + <code>.key</code>)，也支持 PKCS#12 (<code>.pfx</code>)。</p>
+              <form id="tls-pem-form" class="stack">
+                <div class="row-2">
+                  <label class="field">
+                    <span>上传证书文件 (.crt / .pem)</span>
+                    <input id="tls-pem-cert-file" type="file" accept=".crt,.pem,.cer">
+                  </label>
+                  <label class="field">
+                    <span>上传私钥文件 (.key / .pem)</span>
+                    <input id="tls-pem-key-file" type="file" accept=".key,.pem">
+                  </label>
+                </div>
+                <div class="row-2">
+                  <label class="field">
+                    <span>或直接粘贴证书 PEM</span>
+                    <textarea id="tls-pem-cert-text" rows="3" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>或直接粘贴私钥 PEM</span>
+                    <textarea id="tls-pem-key-text" rows="3" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+                  </label>
+                </div>
+                <button type="submit" class="btn btn-primary">导入并热启用 PEM 证书</button>
+              </form>
+
+              <hr class="sep">
+              <form id="tls-pfx-form" class="stack">
+                <div class="row-2">
+                  <label class="field">
+                    <span>上传 PFX 文件 (.pfx / .p12)</span>
+                    <input id="tls-pfx-file" type="file" accept=".pfx,.p12">
+                  </label>
+                  <label class="field">
+                    <span>PFX 保护密码 (无密码可留空)</span>
+                    <input id="tls-pfx-pass" type="password" placeholder="可选密码">
+                  </label>
+                </div>
+                <button type="submit" class="btn btn-ghost">导入并热启用 PFX 证书</button>
+              </form>
+            </div>
+
+            <div class="panel">
+              <h3>模式 C：自动 ACME 真实域名证书 (acme)</h3>
+              <p class="hint">自动向 Let's Encrypt 申请并自动续期；需公网域名解析到本机，且 443 (TLS-ALPN-01) 或 80 (HTTP-01) 可从公网访问。</p>
+              <form id="tls-acme-form" class="stack">
+                <div class="row-2">
+                  <label class="field">
+                    <span>公网域名</span>
+                    <input id="tls-acme-domain" type="text" placeholder="www.example.com" required>
+                  </label>
+                  <label class="field">
+                    <span>通知邮箱 (可选)</span>
+                    <input id="tls-acme-email" type="email" placeholder="admin@example.com">
+                  </label>
+                </div>
+                <label class="field">
+                  <span>HTTP-01 挑战监听地址 (可选，如 :80；留空仅用 TLS-ALPN-01 443)</span>
+                  <input id="tls-acme-http-addr" type="text" placeholder=":80">
+                </label>
+                <button type="submit" class="btn btn-primary">切换为自动 ACME 模式</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Settings & Logs -->
+        <section id="tab-settings" class="tab-panel">
+          <div class="section-head">
+            <h2>端口与安全设置</h2>
+          </div>
+
+          <div class="panel">
+            <form id="settings-form" class="stack">
+              <div class="row-2">
+                <label class="field">
+                  <span>服务端公网 Endpoint IP / 域名 (生成配对码必填)</span>
+                  <input id="set-endpoint" type="text" placeholder="例如 203.0.113.10">
+                </label>
+                <label class="field">
+                  <span>会合点外部访问 URL (留空则按 Endpoint + 监听端口自动拼接)</span>
+                  <input id="set-rv-url" type="text" placeholder="https://203.0.113.10:8443/">
+                </label>
+              </div>
+
+              <div class="row-3">
+                <label class="field">
+                  <span>会合点本地监听地址</span>
+                  <input id="set-rv-listen" type="text" placeholder=":8443">
+                </label>
+                <label class="field">
+                  <span>会合点 SNI (可选)</span>
+                  <input id="set-rv-sni" type="text" placeholder="可选域名">
+                </label>
+                <label class="field">
+                  <span>ACME HTTP-01 监听地址 (可选)</span>
+                  <input id="set-http01" type="text" placeholder="留空或 :80">
+                </label>
+              </div>
+
+              <div class="row-3">
+                <label class="field">
+                  <span>端口池起始</span>
+                  <input id="set-pool-start" type="number" min="1" max="65535" required>
+                </label>
+                <label class="field">
+                  <span>端口池结束</span>
+                  <input id="set-pool-end" type="number" min="1" max="65535" required>
+                </label>
+                <label class="field">
+                  <span>永久禁用端口 (逗号分隔)</span>
+                  <input id="set-blocked-ports" type="text" placeholder="11180">
+                </label>
+              </div>
+
+              <div class="row-4">
+                <label class="field">
+                  <span>全局轮换冷却 (秒)</span>
+                  <input id="set-rot-cd" type="number" min="0" required>
+                </label>
+                <label class="field">
+                  <span>单设备冷却 (秒)</span>
+                  <input id="set-peer-cd" type="number" min="0" required>
+                </label>
+                <label class="field">
+                  <span>坏端口黑名单 TTL (秒)</span>
+                  <input id="set-bad-ttl" type="number" min="60" required>
+                </label>
+                <label class="field">
+                  <span>活跃门控握手窗口 (秒)</span>
+                  <input id="set-gate-sec" type="number" min="1" required>
+                </label>
+              </div>
+
+              <div class="row-3">
+                <label class="field">
+                  <span>默认客户端分流模式</span>
+                  <select id="set-route-mode">
+                    <option value="exclude_lan">exclude_lan (排除局域网，推荐)</option>
+                    <option value="global">global (全代理，含局域网)</option>
+                    <option value="custom">custom (自定义规则)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>下发客户端 DNS (逗号分隔)</span>
+                  <input id="set-dns" type="text" placeholder="1.1.1.1, 8.8.8.8">
+                </label>
+                <label class="check-label align-end">
+                  <input id="set-gate-enabled" type="checkbox">
+                  开启活跃 Peer 健康门控 (防单端断网误轮换)
+                </label>
+              </div>
+
+              <label class="field">
+                <span>伪装落地页 HTML 模板（留空使用内置模板；支持 <code>{{PORT}}</code>、<code>{{EPOCH}}</code>、<code>{{RETRY}}</code>）</span>
+                <textarea id="set-page-template" rows="4" placeholder="留空表示使用默认个人状态伪装页"></textarea>
+              </label>
+
+              <label class="field">
+                <span>修改管理员 Token（留空保持不变，至少 8 位）</span>
+                <input id="set-new-token" type="password" placeholder="可选新令牌">
+              </label>
+
+              <div class="actions">
+                <button type="submit" class="btn btn-primary">保存配置并立即应用</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>实时审计与运行日志</h3>
+              <button id="refresh-logs-btn" class="btn btn-ghost" type="button">刷新日志</button>
+            </div>
+            <div id="logs-box" class="logs-box"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Pairing Modal -->
+  <div id="pairing-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="pairing-title">设备配对码</h3>
+        <button id="pairing-close" class="btn btn-ghost" type="button">关闭</button>
+      </div>
+      <div class="pairing-body">
+        <img id="pairing-qr" class="qr-img" alt="WGX 配对二维码">
+        <div class="stack">
+          <label class="field">
+            <span>统一配对字符串 (<code>wgx://v1/...</code>)</span>
+            <textarea id="pairing-uri" rows="5" readonly></textarea>
+          </label>
+          <div class="actions">
+            <button id="pairing-copy-btn" class="btn btn-primary" type="button">复制配对码</button>
+            <button id="pairing-hide-key-btn" class="btn btn-warn" type="button">已扫码，立即擦除服务端私钥</button>
+          </div>
+          <p class="hint">擦除服务端私钥后，该设备仍可正常联网和取号，但服务端不再保存设备私钥（防截屏或备份泄漏）。</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
