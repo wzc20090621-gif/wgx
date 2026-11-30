@@ -1,137 +1,160 @@
-# WGX — Full-Stack Self-Healing WireGuard Suite
+# WGX — 全栈自愈 WireGuard 套件
+
+[简体中文](README.md) | [English](README_EN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](wgx/go.mod)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android-4c1.svg)](https://github.com/wzc20090621-gif/wgx/releases)
 
-**WGX** is a self-contained, user-friendly WireGuard stack designed for resilient personal and small-team deployments. It replaces multi-process legacy setups (`WS4W` + `Caddy` + external `wireguard.exe`) with single-binary Windows executables, an embedded HTTPS `:443` decoy rendezvous endpoint with 4-layer anti-storm UDP port rotation, kernel-mode **WireGuardNT** throughput, **Safe Connect** anti-lockout verification, and a Jetpack Compose Android client (`dev.wgx.android`).
-
----
-
-## Key Features
-
-- **Single-Binary Windows Server (`wgx-server.exe`)**
-  - Embeds Microsoft-signed `wireguard.dll` (**WireGuardNT** kernel-mode data plane) and an embedded management Web UI (`127.0.0.1:19090`).
-  - Native HTTPS `:443` rendezvous endpoint returning an innocuous HTML status page to unauthenticated `GET /` requests and carrying X25519 + HMAC-SHA256 port-negotiation metadata to authenticated `POST /` clients.
-  - **4-Layer Anti-Storm UDP Port Rotation**: active-peer 60s handshake health gate (ignores false `state=down` reports when another peer is healthy), 30s per-peer & 300s global cooldowns, 24h bad-port blacklist, and atomic `state.json` persistence with instant in-process `ListenPort` hot-swaps.
-  - **3-Mode Live TLS Hot-Swap**: switch lock-free via `GetCertificate` between `self_signed` (zero-CA-install ECDSA + SPKI Pinning), `imported` (PEM / PFX), and `acme` (automatic Let's Encrypt via HTTP-01 or TLS-ALPN-01 on `:443`) without interrupting active UDP tunnels.
-  - Idempotent Windows `NetNat` provisioning & firewall rule management.
-
-- **Windows Client Service & Pure-GUI System Tray (`wgx-client.exe` + `wgx-tray.exe`)**
-  - Runs `WgxClient` as a Windows Service (boots in standby/disconnected mode — zero route changes until connected) with an embedded local Web UI (`127.0.0.1:19091`).
-  - **Safe Connect (Anti-Lockout)**: brings up only the VPN internal subnet first, pulses a WireGuard handshake, and promotes full/split-tunnel routes **only** after verifying connectivity within 5s.
-  - **Dynamic `/32` Physical Gateway Tracker**: watches Windows route/interface changes across Ethernet, Wi-Fi, and mobile hotspots and migrates the server `/32` bypass route automatically.
-  - **3-Mode Split Tunneling + Optional Proxies**: `exclude_lan` (default), `global`, and `custom` IP/CIDR + domain matching via a lightweight local DNS split proxy (`pkg/route/dnsproxy`), plus an optional local mixed SOCKS5/HTTP proxy.
-  - **Pure-GUI System Tray (`wgx-tray.exe`)**: `-H=windowsgui` companion with crisp anti-aliased multi-state shield icons (**Green** = Connected, **Gray** = Standby, **Amber** = Connecting, **Red** = Service Stopped), automatic `TaskbarCreated` recovery, single-instance guard, and quick route switching.
-
-- **Android Client (`wgx/android`, package `dev.wgx.android`)**
-  - Minimal single-page Kotlin + Jetpack Compose Material 3 app with CameraX/ZXing QR code scanning and `wgx://v1/...` URI import.
-  - Direct SPKI Pinning verification (no user CA installation required on Android 7+) alongside standard system trust roots for ACME/CA certificates.
-  - Reuses prebuilt `libwg-go.so` across `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64` with `wgSetConfig` hot port updates, plus `exclude_lan` / `global` / `custom` CIDR + per-app split tunneling.
+**WGX** 是一套围绕 **「单文件自包含 + 内核态 WireGuardNT + HTTPS 443 伪装页会合端口轮换 + 防自锁 Safe Connect」** 构建的个人与小团队专用自愈 WireGuard 全栈方案。它用原生 Go 服务取代传统的 `WS4W` + `Caddy` + 计划任务 + 魔改官方客户端拼接架构，在保留内核态满速转发的同时彻底解决端口轮换风暴、切网失联与客户端配置繁琐问题。
 
 ---
 
-## Architecture
+## 为什么选择 WGX？（方案对比）
+
+| 能力维度 | 官方 WireGuard | 传统 WS4W + Caddy 补丁方案 | **WGX 全栈方案** |
+|---|---|---|---|
+| **服务端部署** | 需手动维护 `.conf` | WS4W GUI + Caddy + 多条计划任务 | **单文件 `wgx-server.exe`**（内置 TLS + WireGuardNT + NetNat + Web UI） |
+| **UDP 端口抗封锁** | 固定单端口，丢包即失联 | 无健康门控，单端波动引发全局轮换风暴 | **4 层防风暴端口轮换**（60s 活跃 Peer 门控 + 双级冷却 + 24h 黑名单） |
+| **TLS 与域名伪装** | 无 | 强依赖外部 Caddy，无域名难配置 | **三模式锁无关热切换**：`self_signed`（免装证书 SPKI Pinning）/ `imported` / `acme`（支持 443 TLS-ALPN-01） |
+| **设备配对导入** | 分发多行 `.conf` 易出错 | `.conf` + `.rendezvous.json` 双文件 | **单一 `wgx://v1/...` 配对串 & 二维码**（1 秒导入密钥/指纹/策略） |
+| **防断开 / 防炸网** | 无预检，连不上即全网断网 | 静态 `/32` 路由，切 Wi-Fi/热点即失效 | **Safe Connect 5s 握手预检** + **动态 `/32` 物理网关追踪** |
+| **分流与代理** | 仅粗粒度 AllowedIPs | 仅基础路由 | **`exclude_lan` / `global` / `custom`（CIDR + 域名 DNS 分流）** + 可选 SOCKS5/HTTP + Android 分应用 |
+| **Windows 桌面体验** | 官方托盘 | 需反复提权、同步状态易打架 | **`WgxClient` 开机仅待机（不改路由）** + **纯 GUI 四色托盘 `wgx-tray.exe`**（无黑框、免 UAC 操作） |
+
+---
+
+## 核心特性
+
+- **服务端（`wgx-server.exe`）**
+  - 内嵌微软签名 `wireguard.dll`（WireGuardNT 内核态数据面）与本地 Web 管理台（`http://127.0.0.1:19090`）。
+  - 原生 HTTPS `:443` 会合点：未鉴权 `GET /` 返回纯静态伪装状态页（`data-node=""`），`POST /` 使用 X25519 + 可选 PSK + HMAC-SHA256 验证客户端并下发当前 UDP 端口与纪元（`epoch`）。
+  - 单一原子持久化 `state.json` + 进程内热修改 `ListenPort` + 自动维护 Windows `NetNat` 与防火墙规则。
+
+- **Windows 客户端与纯 GUI 托盘（`wgx-client.exe` + `wgx-tray.exe`）**
+  - `WgxClient` Windows 服务开机以**待机（未连接）**状态驻留，零后台流量且绝不修改路由；通过系统托盘或浏览器即可免 UAC 一键开关。
+  - **Safe Connect 握手预检**：先仅下发 VPN 内网子网路由并脉冲握手，5 秒内确认联通后再切换全流量/分流路由与 DNS，连不上时自动保护物理网络不中断。
+  - **纯 GUI 四色托盘图标**：绿（已连接带状态点）/ 灰（待机）/ 琥珀黄（连接中）/ 红（后台服务未运行），支持 `TaskbarCreated` 自动恢复与单实例防重。
+
+- **Android 客户端（`wgx/android`，包名 `dev.wgx.android`）**
+  - 极简 Kotlin + Jetpack Compose Material 3 单页应用，支持摄像头扫码与剪贴板一键导入 `wgx://v1/...`。
+  - 原生 SPKI 指纹校验（Android 7+ 免安装系统用户根证书），同时兼容公信 CA / Let's Encrypt 证书。
+  - 复用四架构预编译 `libwg-go.so`（`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`），端口切换通过 `wgSetConfig` 毫秒级热更新不断流，支持全代理 / 排除局域网 / 自定义 CIDR / 分应用黑白名单。
+
+---
+
+## 系统架构
 
 ```mermaid
 flowchart LR
-    subgraph Srv["Server: wgx-server.exe (Windows Service)"]
-        S_Web["Local Web UI (127.0.0.1:19090)"]
-        S_TLS["Native TLS :443 (self_signed / imported / acme)"]
-        S_RV["Rendezvous State Machine (Anti-Storm + 24h Blacklist)"]
+    subgraph Srv["服务端: wgx-server.exe (Windows Service)"]
+        S_Web["本地 Web 管理台 (127.0.0.1:19090)"]
+        S_TLS["原生 TLS :443 (self_signed / imported / acme)"]
+        S_RV["防风暴会合状态机 (活跃门控 + 24h 黑名单)"]
         S_WG["WireGuardNT (wireguard.dll) + NetNat"]
         S_Web --> S_TLS --> S_RV --> S_WG
     end
 
-    subgraph Win["Windows Client: wgx-client.exe + wgx-tray.exe"]
-        W_Tray["Pure-GUI Tray + Local Web UI (127.0.0.1:19091)"]
-        W_Svc["WgxClient Service (Safe Connect + Dynamic /32)"]
-        W_WG["WireGuardNT + Split DNS Proxy"]
+    subgraph Win["Windows 客户端: wgx-client.exe + wgx-tray.exe"]
+        W_Tray["纯 GUI 四色托盘 + 本地 Web 台 (127.0.0.1:19091)"]
+        W_Svc["WgxClient 服务 (Safe Connect + 动态 /32 网关追踪)"]
+        W_WG["WireGuardNT + 本地 DNS 分流器"]
         W_Tray --> W_Svc --> W_WG
     end
 
-    subgraph And["Android Client: dev.wgx.android"]
-        A_UI["Compose App (QR / Clipboard wgx://v1/)"]
-        A_RV["Pinned HTTPS Rendezvous Client"]
-        A_Go["VpnService + libwg-go (wgSetConfig)"]
+    subgraph And["Android 客户端: dev.wgx.android"]
+        A_UI["Compose 单页 App (扫码 / 粘贴 wgx://v1/)"]
+        A_RV["SPKI Pinning / CA 会合客户端"]
+        A_Go["VpnService + libwg-go (wgSetConfig 热切)"]
         A_UI --> A_RV --> A_Go
     end
 
-    Win <-->|"HTTPS :443 (SPKI Pinning / System CA)"| S_TLS
-    And <-->|"HTTPS :443 (SPKI Pinning / System CA)"| S_TLS
-    Win <-->|"WireGuard UDP (Active Port Pool)"| S_WG
-    And <-->|"WireGuard UDP (Active Port Pool)"| S_WG
+    Win <-->|"HTTPS :443 (取号 / 自愈)"| S_TLS
+    And <-->|"HTTPS :443 (取号 / 自愈)"| S_TLS
+    Win <-->|"WireGuard UDP (动态端口池)"| S_WG
+    And <-->|"WireGuard UDP (动态端口池)"| S_WG
 ```
 
 ---
 
-## Repository Layout
+## 运行环境与端口清单
 
-```text
-.
-├── LICENSE
-├── README.md
-├── docs/
-│   ├── ARCHITECTURE.md               # Full protocol, routing, and security architecture design
-│   └── DEPLOYMENT_AND_MIGRATION.md   # Side-by-side verification, :443 cutover, and cleanup runbook
-└── wgx/
-    ├── go.mod
-    ├── cmd/
-    │   ├── wgx-server/               # Windows Server service & CLI
-    │   ├── wgx-client/               # Windows Client service & CLI
-    │   └── wgx-tray/                 # Pure-GUI Windows system tray companion
-    ├── pkg/
-    │   ├── proto/                    # wgx://v1/ pairing payload codec, Curve25519 + HMAC auth, HTML decoy
-    │   ├── tlsmanager/               # 3-mode hot-swappable TLS + SPKI pinning
-    │   ├── route/                    # CIDR difference router, physical gateway watcher, DNS & mixed proxy
-    │   └── wgnt/                     # Embedded wireguard.dll loader & WireGuardNT UAPI wrapper
-    ├── internal/
-    │   ├── server/                   # State store, rendezvous state machine, NetNat, Web UI server
-    │   ├── client/                   # Safe Connect controller, split-tunnel runtime, Web UI server
-    │   └── tray/                     # Anti-aliased shield icons, PE .syso generator, Win32 tray loop
-    ├── web/                          # Embedded static assets (server & client Web UIs)
-    ├── deploy/                       # PowerShell scripts for deployment, probing, cutover, and cleanup
-    ├── third_party/wireguard-windows/# Minimal WireGuardNT / winipcfg / firewall Go bindings (MIT)
-    └── android/                      # Standalone Gradle / Jetpack Compose Android project
-```
+| 项目 | 要求 / 默认端口 | 说明 |
+|---|---|---|
+| **服务端系统** | Windows Server 2019+ / Windows 10/11（`amd64`，管理员权限） | 支持 `New-NetNat`（无 ICS `SharedAccess` 冲突） |
+| **Windows 客户端** | Windows 10 / 11（`amd64`，安装服务需管理员，日常使用免 UAC） | 无需提前安装官方 WireGuard |
+| **Android 客户端** | Android 7.0+（API 24+，编译目标 API 35/36） | 支持 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64` |
+| **公网放行端口** | **TCP `443`** + **UDP `22000–22999`**（可自定义） | 若使用 ACME HTTP-01 模式可另放行 TCP `80`（也可用 443 TLS-ALPN-01 免开 80） |
+| **本机回环端口** | `127.0.0.1:19090`（服务端 UI）、`127.0.0.1:19091`（客户端 UI） | 仅限本地回环访问 + Token/CSRF 校验，不对外暴露 |
+| **客户端本地代理** | `127.0.0.53:53`（本地 DNS 分流器）、`127.0.0.1:10808`（可选混合代理） | DNS 分流器仅在开启域名规则时启用；混合代理默认关闭 |
 
 ---
 
-## Quickstart (Using Prebuilt Release Assets)
+## 5 分钟快速上手（使用 Release 成品包）
 
-Download `wgx-windows-bundle-amd64.zip` (or individual binaries) and `wgx-android-debug.apk` from the [GitHub Releases](../../releases) page, and verify checksums against `SHA256SUMS.txt`.
+前往 [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) 下载 `wgx-windows-bundle-amd64.zip`（或各单文件）与 `wgx-android-debug.apk`，并对照 `SHA256SUMS.txt` 校验文件指纹。
 
-### 1. Windows Server (`wgx-server.exe`)
+> 如果服务器和电脑上**正在运行旧版 `WS4W + Caddy + WireGuard` 现网且希望零断联平滑替换**，请改用旁路测试流程：[docs/MIGRATION.md](docs/MIGRATION.md)。
 
-Ensure your cloud security group / firewall allows **TCP `443`** and your UDP port pool (default **UDP `22000–22999`**), then run in **Administrator PowerShell**:
+### 1. 部署服务端（全新安装直接监听 `:443`）
+
+确保云服务器安全组已放行 **TCP `443`** 与 **UDP `22000–22999`**，解压 Windows 套件后以**管理员身份**运行 PowerShell：
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\deploy\server-phase1-sidebyside.ps1 -PublicEndpoint "203.0.113.10" -RendezvousPort 443
 ```
 
-Open `http://127.0.0.1:19090` in the server browser, paste the printed `Admin Token`, create devices under **设备管理**, and copy the `wgx://v1/...` pairing URI or scan the QR code.
+1. 终端会输出本机管理台地址 `http://127.0.0.1:19090` 与 **`Admin Token`**（随时可通过 `wgx-server.exe status` 找回）。
+2. 在服务器浏览器登录管理台 → 切到 **「2. 设备管理」** → 新建设备（建议保持勾选 PSK）→ 点击 **「配对二维码」** 或复制 `wgx://v1/...` 配对码。
+3. **（可选）启用域名真证书**：若已有域名解析到服务器 IP，在 **「3. 证书中心」** 选 `ACME`，填入域名后**将 HTTP-01 端口留空**即可直接走 `443`（TLS-ALPN-01）自动签发 Let's Encrypt 证书，无需占用 80 端口。
 
-> To migrate from an older setup using port `:8443` side-by-side first, see [docs/DEPLOYMENT_AND_MIGRATION.md](docs/DEPLOYMENT_AND_MIGRATION.md).
+### 2. 安装 Windows 客户端（待机服务 + 开机自动四色托盘）
 
-### 2. Windows Client (`wgx-client.exe` + `wgx-tray.exe`)
-
-In **Administrator PowerShell** inside your extracted release folder:
+在本机电脑解压 Windows 套件，以**管理员身份**打开 PowerShell 运行：
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\deploy\client-install.ps1
 ```
 
-This installs the `WgxClient` service in standby mode (boots disconnected without touching routes) and launches `wgx-tray.exe` in the notification area (also registered to auto-start on sign-in; pass `-NoAutoStartTray` to disable). Left-click the tray icon to open the Web UI (`http://127.0.0.1:19091`), paste your `wgx://v1/...` pairing string, and click **一键连接**.
+安装完成后，右下角系统托盘会立即出现 WGX 盾牌图标，并且已自动配置随用户登录自启（如不希望托盘开机自启可加 `-NoAutoStartTray`）：
 
-### 3. Android Client (`wgx-android-debug.apk`)
+| 托盘颜色 | 状态含义 | 交互操作 |
+|---|---|---|
+| **灰色盾牌** | 后台服务已待机，VPN 未连接（零路由修改） | **左键**：打开 Web 控制台 (`127.0.0.1:19091`) |
+| **琥珀黄盾牌** | 正在 443 取号或 Safe Connect 握手预检 | **右键**：查看实时状态、一键连接/断开 |
+| **绿色盾牌 + 绿点** | 隧道已建立且保护生效 | **右键**：快速切换 `排除局域网` / `全代理` / `自定义` |
+| **红色盾牌** | 后台 `WgxClient` 服务未运行 | **右键**：「一键恢复物理网络」或「退出托盘」 |
 
-Install `wgx-android-debug.apk` (package `dev.wgx.android`), open **WGX VPN**, tap **扫码导入** (or paste `wgx://v1/...`), grant VPN permission, and connect.
+> 左键打开控制台 → 粘贴服务端导出的 `wgx://v1/...` 配对码保存 → 点击 **「一键连接」** 即可完成全部配置。
+
+### 3. 安装 Android 客户端
+
+在手机或平板安装 `wgx-android-debug.apk`（包名 `dev.wgx.android`）→ 打开 **WGX VPN** → 点击 **「扫码导入」**（或粘贴 `wgx://v1/...`）→ 授予 VPN 权限 → 点击 **「一键连接 VPN」**。
 
 ---
 
-## Building from Source
+## 常用命令行速查
 
-### Windows Binaries (Go 1.26+)
+```powershell
+# 服务端 CLI
+wgx-server.exe status                                      # 查看状态、当前 UDP 端口与 Admin Token
+wgx-server.exe reset-token                                 # 随机重置管理员登录 Token
+wgx-server.exe run -no-tunnel -rv-listen 127.0.0.1:18443   # 无驱动调试模式运行
+
+# 客户端 & 托盘 CLI
+wgx-client.exe status                                      # 查看当前配置、直连带 Token URL
+wgx-client.exe import -uri "wgx://v1/..."                  # 命令行导入配对码
+wgx-client.exe run -tray                                   # 前台命令行启动（调试用）
+wgx-tray.exe -data "C:\ProgramData\wgx-client"             # 单独拉起纯 GUI 托盘伴侣
+```
+
+---
+
+## 从源码编译
+
+### Windows 端（Go 1.26+）
 
 ```powershell
 cd wgx
@@ -143,18 +166,49 @@ go build -trimpath -ldflags "-s -w" -o ..\dist\wgx-client.exe ./cmd/wgx-client
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o ..\dist\wgx-tray.exe ./cmd/wgx-tray
 ```
 
-### Android APK (JDK 21 + Android SDK 36)
+### Android 端（JDK 21 + Android SDK 36）
 
 ```bash
 cd wgx/android
-# Ensure local.properties points sdk.dir to your Android SDK path
+# 确保 local.properties 内 sdk.dir 指向你的 Android SDK 路径
 ./gradlew testDebugUnitTest assembleDebug --no-daemon
 ```
 
 ---
 
-## Documentation & License
+## 仓库结构
 
-- [Architecture & Protocol Specification](docs/ARCHITECTURE.md)
-- [Side-by-Side Verification & Migration Guide](docs/DEPLOYMENT_AND_MIGRATION.md)
-- Released under the [MIT License](LICENSE).
+```text
+.
+├── LICENSE
+├── README.md
+├── README_EN.md
+├── SECURITY.md
+├── CONTRIBUTING.md
+├── docs/
+│   ├── USER_GUIDE.md                 # 详细配置手册、Web UI 功能拆解、卸载与排错 FAQ
+│   ├── ARCHITECTURE.md               # 全栈架构、wgx:// 协议、4 层防风暴与安全设计
+│   └── MIGRATION.md                  # 零断联旁路部署、6 项验收与 443 切换指南
+└── wgx/
+    ├── go.mod
+    ├── cmd/                          # wgx-server / wgx-client / wgx-tray 入口与 COFF .syso 图标
+    ├── pkg/                          # proto / tlsmanager / route / wgnt 核心公共库
+    ├── internal/                     # server / client / tray 业务逻辑与单测
+    ├── web/                          # 内嵌服务端与客户端 Web 管理台静态资源
+    ├── deploy/                       # PowerShell 安装、切 443、探测与清理脚本
+    ├── third_party/wireguard-windows/# 精简内置 WireGuardNT / winipcfg / firewall Go 绑定 (MIT)
+    └── android/                      # 独立 Gradle / Jetpack Compose Android 工程
+```
+
+---
+
+## 文档导航与合规声明
+
+- **用户配置与排错大全**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **架构与协议规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **零断联迁移指南**：[docs/MIGRATION.md](docs/MIGRATION.md)
+- **安全模型与漏洞报告**：[SECURITY.md](SECURITY.md)
+- **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md)
+- **开源协议**：基于 [MIT License](LICENSE) 发布（内含 WireGuardNT / `wireguard-windows` / `wireguard-go` 第三方声明）。
+
+> **合规与使用声明**：本项目用于自建内网穿透、远程运维及受保护的网络通信实验，请遵守所在国家/地区法律法规与云服务商使用条款。
