@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](wgx/go.mod)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android-4c1.svg)](https://github.com/wzc20090621-gif/wgx/releases)
 
-**WGX** 是一套围绕 **「单文件自包含 + 内核态 WireGuardNT + HTTPS 443 伪装页会合端口轮换 + 防自锁 Safe Connect」** 构建的个人与小团队专用自愈 WireGuard 全栈方案。它用原生 Go 服务取代传统的 `WS4W` + `Caddy` + 计划任务 + 魔改官方客户端拼接架构，在保留内核态满速转发的同时彻底解决端口轮换风暴、切网失联与客户端配置繁琐问题。
+**WGX** 是一套围绕 **「零外部依赖一键安装 + 内核态 WireGuardNT + HTTPS 443 伪装页会合端口轮换 + 防自锁 Safe Connect」** 构建的个人与小团队专用自愈 WireGuard 全栈方案。它用原生 Go 服务与图形化安装包取代传统的 `WS4W` + `Caddy` + 计划任务 + 魔改官方客户端拼接架构，在保留内核态满速转发的同时彻底解决端口轮换风暴、切网失联与客户端配置繁琐问题。
 
 ---
 
@@ -14,7 +14,7 @@
 
 | 能力维度 | 官方 WireGuard | 传统 WS4W + Caddy 补丁方案 | **WGX 全栈方案** |
 |---|---|---|---|
-| **服务端部署** | 需手动维护 `.conf` | WS4W GUI + Caddy + 多条计划任务 | **单文件 `wgx-server.exe`**（内置 TLS + WireGuardNT + NetNat + Web UI） |
+| **服务端部署** | 需手动维护 `.conf` | WS4W GUI + Caddy + 多条计划任务 | **一键安装包 / 自包含 `wgx-server.exe`**（内置 TLS + WireGuardNT + NetNat + Web UI） |
 | **UDP 端口抗封锁** | 固定单端口，丢包即失联 | 无健康门控，单端波动引发全局轮换风暴 | **4 层防风暴端口轮换**（60s 活跃 Peer 门控 + 双级冷却 + 24h 黑名单） |
 | **TLS 与域名伪装** | 无 | 强依赖外部 Caddy，无域名难配置 | **三模式锁无关热切换**：`self_signed`（免装证书 SPKI Pinning）/ `imported` / `acme`（支持 443 TLS-ALPN-01） |
 | **设备配对导入** | 分发多行 `.conf` 易出错 | `.conf` + `.rendezvous.json` 双文件 | **单一 `wgx://v1/...` 配对串 & 二维码**（1 秒导入密钥/指纹/策略） |
@@ -96,7 +96,7 @@ flowchart LR
 - **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.1.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
 - **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.1.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
 - **Android 客户端**：`wgx-android-debug.apk`
-- 便携压缩包与单文件（高级/旁路迁移用）：`wgx-windows-bundle-amd64.zip`
+- 便携压缩包与独立可执行文件（高级/旁路迁移用）：`wgx-windows-bundle-amd64.zip`
 
 > 如果服务器和电脑上**正在运行旧版 `WS4W + Caddy + WireGuard` 现网且希望零断联平滑替换**，请改用旁路测试流程：[docs/MIGRATION.md](docs/MIGRATION.md)。
 

@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](wgx/go.mod)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android-4c1.svg)](https://github.com/wzc20090621-gif/wgx/releases)
 
-**WGX** is a self-contained, resilient WireGuard suite built around **single-binary Windows executables, kernel-mode WireGuardNT throughput, an HTTPS `:443` decoy rendezvous endpoint with 4-layer anti-storm UDP port rotation, Safe Connect anti-lockout verification, and a Jetpack Compose Android client (`dev.wgx.android`)**.
+**WGX** is a self-contained, resilient WireGuard suite built around **one-click Windows installers (zero external dependencies), kernel-mode WireGuardNT throughput, an HTTPS `:443` decoy rendezvous endpoint with 4-layer anti-storm UDP port rotation, Safe Connect anti-lockout verification, and a Jetpack Compose Android client (`dev.wgx.android`)**.
 
 ---
 
@@ -14,7 +14,7 @@
 
 | Capability | Stock WireGuard | Legacy WS4W + Caddy Stack | **WGX Suite** |
 |---|---|---|---|
-| **Server Deployment** | Manual `.conf` files | WS4W WPF app + Caddy + scheduled tasks | **Single `wgx-server.exe`** (TLS + WireGuardNT + NetNat + Web UI) |
+| **Server Deployment** | Manual `.conf` files | WS4W WPF app + Caddy + scheduled tasks | **One-click installer / self-contained `wgx-server.exe`** (TLS + WireGuardNT + NetNat + Web UI) |
 | **UDP Port Resilience** | Static UDP port | No health gate; single-client hiccup triggers global rotation storm | **4-Layer Anti-Storm Rotation** (60s active-peer gate + dual cooldowns + 24h blacklist) |
 | **TLS & Camouflage** | None | Requires external Caddy + domain | **Lock-Free 3-Mode Hot-Swap**: `self_signed` (SPKI Pinning), `imported` (PEM/PFX), `acme` (HTTP-01 / 443 TLS-ALPN-01) |
 | **Client Pairing** | Error-prone `.conf` copy/paste | `.conf` + `.rendezvous.json` sidecar | **Single `wgx://v1/...` URI & QR Code** |
