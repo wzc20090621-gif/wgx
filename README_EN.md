@@ -30,7 +30,7 @@
   - Embeds Microsoft-signed `wireguard.dll` (**WireGuardNT**) and a localhost Web console (`http://127.0.0.1:19090`).
   - Native HTTPS `:443` decoy rendezvous endpoint: unauthenticated `GET /` serves a clean static HTML status page (`data-node=""`), while authenticated `POST /` (X25519 + optional PSK + HMAC-SHA256) returns the active UDP port and rotation `epoch`.
   - Atomic single-file `state.json` persistence, in-memory `ListenPort` hot-swaps, and automatic Windows `NetNat` + firewall provisioning.
-  - **L3 Chained Dual-Hop Mode (New)**: the same `wgx-server.exe` can hot-switch from direct exit mode to a Hop 1 relay by importing a Hop 2 `wgx://v1/...` URI in the Web UI — in-process dual WireGuard + stateful L3 NAT (TCP/UDP/ICMP, automatic TCP MSS clamping & PMTUD) with **zero client changes, independent 443 port rotation on both hops, and zero host routing table changes**.
+  - **Single-Hop / Two-Hop / Multi-Hop Chaining (New in v1.2.0)**: the same `wgx-server.exe` runs as a direct exit node or hot-switches into a chained relay by importing the next hop's `wgx://v1/...` URI — supporting **2-hop or arbitrary N-hop chains** (`A → B → C`). Built on in-process dual WireGuard + stateful L3 NAT (TCP/UDP/ICMP, automatic TCP MSS clamping & PMTUD) with **zero client changes, independent 443 port rotation per hop, non-shrinking MTU across hops, and zero host routing table changes**.
 
 - **Windows Client Service & Pure-GUI Tray (`wgx-client.exe` + `wgx-tray.exe`)**
   - `WgxClient` boots in **standby (disconnected)** mode with zero route mutations until you connect; control daily connections from the tray or browser with **no UAC prompts**.
@@ -138,6 +138,14 @@ Pass `-NoAutoStartTray` to `client-install.ps1` if you do not want the tray shor
 
 Install `wgx-android-debug.apk` (`dev.wgx.android`), open **WGX VPN**, tap **扫码导入** (or paste `wgx://v1/...`), grant VPN permission, and connect.
 
+### 4. (Optional) Two-Hop / Multi-Hop Chaining in 30 Seconds
+
+The same `WGX-Server-Setup-v1.2.0-amd64.exe` supports **single-hop, two-hop, or N-hop chains** (`Client ↔ Hop 1 ↔ Hop 2 [↔ Hop 3...] ↔ Internet`) with **zero changes to Windows or Android clients**:
+
+1. **Final Exit Server**: Keep direct mode, create a peer (e.g., `hop1-relay`) in Web UI **2. 设备管理**, and copy its `wgx://v1/...` URI.
+2. **Relay Server(s)**: Open `http://127.0.0.1:19090` → **5. 二跳级联** → paste the next hop's `wgx://v1/...` URI and enable chaining (or run `wgx-server.exe upstream-import -uri "wgx://v1/..." -enable`).
+3. **Clients**: Import only **Hop 1's** `wgx://v1/...` pairing code. Clients only ever talk HTTPS `:443` and UDP to Hop 1 (observers on Client ↔ Hop 1 never see Hop 2+), identical `10.254.0.0/24` subnets across hops never collide, and MTU does not shrink with hop count because each hop decrypts and re-encrypts at L3. For extra stealth, restrict the exit server's security group (TCP `443` + UDP `22000–22999`) to the relay server's public IP, use independent TLS domains/certificates per hop, and keep chains acyclic (`A → B → C`).
+
 ---
 
 ## CLI Quick Reference
@@ -146,6 +154,7 @@ Install `wgx-android-debug.apk` (`dev.wgx.android`), open **WGX VPN**, tap **扫
 # Server
 wgx-server.exe status
 wgx-server.exe reset-token
+wgx-server.exe upstream-import -uri "wgx://v1/..." -enable
 wgx-server.exe run -no-tunnel -rv-listen 127.0.0.1:18443
 
 # Windows Client & Tray

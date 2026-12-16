@@ -211,9 +211,9 @@ Windows 与 Android 数据面均运行在原生内核/TUN 通道（Windows `Wire
 
 ---
 
-## 7. L3 级联二跳架构（Windows + Windows 双 WGX 串联）
+## 7. L3 级联二跳 / 多跳架构（单跳、二跳与任意 N 跳链式串联）
 
-WGX 服务端原生支持 **单跳直连落地（`direct`）** 与 **二跳级联中转（`chained`）** 双模式热切换，且对现有 Windows / Android 客户端与二跳落地机保持 **零改动兼容**。
+WGX 服务端原生支持 **单跳直连落地（`direct`）** 与 **级联中转（`chained`）** 双模式热切换：每台 `wgx-server` 对下游暴露标准 `wgx://v1/...`、对上游消费标准 `wgx://v1/...`，因此可自由组成 **单跳、二跳或任意 N 跳无环链（`A → B → C ...`）**，且对现有 Windows / Android 客户端与最终落地机保持 **零改动兼容**。
 
 ### 7.1 为什么 Windows 一跳不能直接堆叠双 WireGuardNT 网卡？
 

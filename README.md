@@ -30,7 +30,7 @@
   - 内嵌微软签名 `wireguard.dll`（WireGuardNT 内核态数据面）与本地 Web 管理台（`http://127.0.0.1:19090`）。
   - 原生 HTTPS `:443` 会合点：未鉴权 `GET /` 返回纯静态伪装状态页（`data-node=""`），`POST /` 使用 X25519 + 可选 PSK + HMAC-SHA256 验证客户端并下发当前 UDP 端口与纪元（`epoch`）。
   - 单一原子持久化 `state.json` + 进程内热修改 `ListenPort` + 自动维护 Windows `NetNat` 与防火墙规则。
-  - **L3 级联二跳中转模式（新增）**：同一份 `wgx-server.exe` 既可作单跳落地机，也可在「5. 二跳级联」粘贴二跳配对码一键热切换为**一跳中转机**——进程内双 WireGuard + 状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD），**客户端零改动、两跳各自独立 443 防封换端口、不改 Windows 路由表不断 RDP**。
+  - **单跳 / 二跳 / 多跳级联模式（v1.2.0 新增）**：同一份 `wgx-server.exe` 既可作单跳落地机，也可在「5. 二跳级联」粘贴下一跳的 `wgx://v1/...` 配对码一键热切换为中转机，支持 **二跳及任意 N 跳链式串联**（`A → B → C ...`）。进程内双 WireGuard + 状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD），**客户端零改动、每跳独立 443 防封换端口、MTU 不随跳数缩水、不改 Windows 路由表不断 RDP**。
 
 - **Windows 客户端与纯 GUI 托盘（`wgx-client.exe` + `wgx-tray.exe`）**
   - `WgxClient` Windows 服务开机以**待机（未连接）**状态驻留，零后台流量且绝不修改路由；通过系统托盘或浏览器即可免 UAC 一键开关。
@@ -142,14 +142,28 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 在手机或平板安装 `wgx-android-debug.apk`（包名 `dev.wgx.android`）→ 打开 **WGX VPN** → 点击 **「扫码导入」**（或粘贴 `wgx://v1/...`）→ 授予 VPN 权限 → 点击 **「一键连接 VPN」**。
 
+### 4. （可选）30 秒搭建二跳 / 多跳级联链路
+
+同一份 `WGX-Server-Setup-v1.2.0-amd64.exe` 天然支持 **单跳 / 二跳 / 三跳及任意 N 跳链式串联**（`客户端 ↔ 一跳 ↔ 二跳 [↔ 三跳...] ↔ 公网`），**无需修改或重装任何 Windows / Android 客户端**：
+
+1. **最后一台落地机（Exit）**：保持默认单跳直连模式，在管理台「2. 设备管理」新建一台设备（如 `hop1-relay`），复制其 `wgx://v1/...` 配对码。
+2. **前序中转机（Hop 1 / Hop 2...）**：安装同款 `wgx-server`，打开 `http://127.0.0.1:19090` → 进入 **「5. 二跳级联」** → 粘贴下一跳的 `wgx://v1/...` 配对码并点击 **「导入二跳配对码并热生效」**（也可命令行执行 `wgx-server.exe upstream-import -uri "wgx://v1/..." -enable`）。
+3. **客户端接入**：电脑与手机只导入 **第一跳** 导出的标准 `wgx://v1/...` 配对码即可；后续在服务端热切换落地机或增减跳数，客户端完全无感且无需重扫。
+
+**链路隔离与隐蔽性要点：**
+- **客户端绝不访问二跳**：客户端的 `443` 取号与 UDP 流量只发往一跳，二跳 `443` 取号由一跳服务端自身发起，客户端 ↔ 一跳链路上的中间人无法发现后续节点存在。
+- **同网段零冲突 & MTU 不缩水**：所有节点即便都使用 `10.254.0.0/24` 也不会冲突；每跳为 L3 解密后重加密（非套娃嵌套），多跳下 MTU 依然稳定保持 `1380`。
+- **加固建议**：落地机可仅向中转机公网 IP 放行安全组（TCP `443` + UDP `22000–22999`）；各跳若使用域名证书，建议独立域名与独立证书避免 CT 日志关联；多跳串联请保持单向无环（如 `A → B → C`）。
+
 ---
 
 ## 常用命令行速查
 
 ```powershell
 # 服务端 CLI
-wgx-server.exe status                                      # 查看状态、当前 UDP 端口与 Admin Token
+wgx-server.exe status                                      # 查看状态、运行模式、当前 UDP 端口与 Admin Token
 wgx-server.exe reset-token                                 # 随机重置管理员登录 Token
+wgx-server.exe upstream-import -uri "wgx://v1/..." -enable # 导入下一跳配对码并启用级联模式
 wgx-server.exe run -no-tunnel -rv-listen 127.0.0.1:18443   # 无驱动调试模式运行
 
 # 客户端 & 托盘 CLI
