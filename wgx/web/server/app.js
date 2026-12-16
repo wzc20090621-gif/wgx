@@ -64,6 +64,7 @@
       refreshTimer = setInterval(() => {
         loadStatus();
         loadPeers();
+        loadUpstream();
       }, 6000);
     }
   }
@@ -96,12 +97,22 @@
       const s = await api('/api/status');
       $('top-subtitle').textContent = `${s.interfaceName} (${s.subnet}) · 会合点 ${s.rendezvousListenAddr}`;
       const livePill = $('live-pill');
+      const isChained = s.serverMode === 'chained';
+      const up = s.upstream || {};
       if (s.tunnelError) {
         livePill.textContent = '驱动异常';
         livePill.className = 'pill pill-err';
       } else if (s.noTunnel) {
-        livePill.textContent = '模拟模式 (--no-tunnel)';
+        livePill.textContent = isChained ? '二跳模拟 (--no-tunnel)' : '模拟模式 (--no-tunnel)';
         livePill.className = 'pill pill-warn';
+      } else if (isChained) {
+        if (up.connected) {
+          livePill.textContent = '二跳级联运行中';
+          livePill.className = 'pill pill-ok';
+        } else {
+          livePill.textContent = '二跳等待握手';
+          livePill.className = 'pill pill-warn';
+        }
       } else {
         livePill.textContent = 'WireGuardNT 运行中';
         livePill.className = 'pill pill-ok';
@@ -118,14 +129,22 @@
       if (s.tunnelError) {
         $('ov-tunnel-state').textContent = '错误';
       } else if (s.noTunnel) {
-        $('ov-tunnel-state').textContent = '内存模拟';
+        $('ov-tunnel-state').textContent = isChained ? '二跳模拟' : '内存模拟';
+      } else if (isChained) {
+        $('ov-tunnel-state').textContent = '二跳级联 (双 WGX)';
       } else {
-        $('ov-tunnel-state').textContent = '内核态正常';
+        $('ov-tunnel-state').textContent = '内核态直连落地';
       }
       const nn = s.netNat || {};
-      $('ov-netnat').textContent = `NetNat: ${nn.message || '--'}`;
+      if (isChained) {
+        const upLabel = up.endpoint ? `${up.endpoint}:${up.activePort || up.initialPort || '--'}` : '--';
+        $('ov-netnat').textContent = `二跳出口: ${upLabel} (${up.connected ? '已握手' : (up.state || '连接中')})`;
+      } else {
+        $('ov-netnat').textContent = `NetNat: ${nn.message || '--'}`;
+      }
 
       const details = [
+        ['运行转发模式', isChained ? '二跳级联中转（内置双 WGX + L3 NAT，免改系统路由）' : '单跳直连落地（WireGuardNT 内核态 + NetNat）'],
         ['服务端公钥', s.serverPublicKey],
         ['公网 Endpoint', s.publicEndpoint || '未配置（请在「端口与安全」填写）'],
         ['会合点对外 URL', s.rendezvousPublicUrl || '(自动按 Endpoint 生成)'],
@@ -133,6 +152,9 @@
         ['端口池范围', `${s.portPoolStart} - ${s.portPoolEnd}`],
         ['活跃 SPKI 指纹', (s.activePins && s.activePins.join(', ')) || '无（ACME 公信 CA 模式）'],
       ];
+      if (isChained && up.endpoint) {
+        details.push(['二跳落地节点', `${up.name || 'Hop2'} (${up.endpoint}:${up.activePort || '--'} · 分配 IP ${up.clientIp || '--'})`]);
+      }
       if (s.tunnelError) {
         details.push(['驱动错误信息', s.tunnelError]);
       }
@@ -259,12 +281,84 @@
     }
   }
 
+  let latestUpstreamState = null;
+
+  async function loadUpstream() {
+    try {
+      const u = await api('/api/upstream');
+      latestUpstreamState = u;
+
+      const pill = $('up-state-pill');
+      if (!u.configured) {
+        pill.textContent = '未配置二跳';
+        pill.className = 'pill pill-muted';
+      } else if (!u.enabled) {
+        pill.textContent = '已停用（当前直连落地）';
+        pill.className = 'pill pill-muted';
+      } else if (u.connected) {
+        pill.textContent = '二跳已联通';
+        pill.className = 'pill pill-ok';
+      } else if (u.lastError) {
+        pill.textContent = '二跳异常 / 自愈中';
+        pill.className = 'pill pill-err';
+      } else {
+        pill.textContent = '二跳握手中';
+        pill.className = 'pill pill-warn';
+      }
+
+      const toggleBtn = $('up-toggle-btn');
+      toggleBtn.textContent = u.enabled ? '停用二跳（切回直连落地）' : '启用二跳级联';
+      toggleBtn.className = u.enabled ? 'btn btn-warn' : 'btn btn-primary';
+      toggleBtn.disabled = !u.configured;
+      $('up-sync-btn').disabled = !u.enabled;
+      $('up-clear-btn').disabled = !u.configured;
+
+      if (document.activeElement !== $('up-set-mtu')) {
+        $('up-set-mtu').value = u.mtu || 1380;
+      }
+      $('up-set-p2p').checked = !!u.allowPeerToPeer;
+      if (document.activeElement !== $('up-import-mtu')) {
+        $('up-import-mtu').value = u.mtu || 1380;
+      }
+
+      const nat = u.nat || {};
+      const lookup = u.lastLookup || null;
+      const lookupStr = lookup
+        ? `${lookup.status || '--'} (port=${lookup.port || 0}, epoch=${lookup.epoch || 0}, ${Math.round((lookup.latency || 0) / 1e6)} ms)`
+        : '尚未执行';
+
+      const items = [
+        ['配置状态', u.configured ? (u.enabled ? '已启用二跳级联中转' : '已导入配对码（当前未启用）') : '尚未导入二跳配对码'],
+        ['二跳节点名称', u.name || '--'],
+        ['二跳 Endpoint', u.endpoint ? `${u.endpoint} (分配隧道 IP: ${u.clientIp || '--'})` : '--'],
+        ['二跳活跃 UDP 端口', u.activePort ? `${u.activePort} / UDP (Epoch #${u.activeEpoch || 0})` : (u.initialPort ? `${u.initialPort} / UDP (初始)` : '--')],
+        ['二跳 443 会合点', u.rendezvousUrl || '--'],
+        ['二跳 TLS 校验 / PSK', u.configured ? `${u.pinned ? `SPKI Pinning (${u.pinCount} 个指纹)` : '系统公信 CA'} · ${u.hasPsk ? '已启用 PSK' : '无 PSK'}` : '--'],
+        ['二跳最近握手', u.lastHandshake ? formatTime(u.lastHandshake) : '尚未握手'],
+        ['二跳累计流量', `↓ ${formatBytes(u.rxBytes)} / ↑ ${formatBytes(u.txBytes)}`],
+        ['最近一次二跳 443 取号', lookupStr],
+        ['上游 MTU / P2P', `${u.mtu || 1380} 字节 (TCP MSS≤${(u.mtu || 1380) - 40}) · P2P ${u.allowPeerToPeer ? '开启' : '关闭'}`],
+        ['L3 NAT 活跃会话', `TCP ${nat.activeTcp || 0} · UDP ${nat.activeUdp || 0} · ICMP ${nat.activeIcmp || 0}`],
+        ['L3 NAT 转发统计', `上行 ${nat.upPackets || 0} 包 (${formatBytes(nat.upBytes)}) · 下行 ${nat.downPackets || 0} 包 (${formatBytes(nat.downBytes)}) · MSS钳制 ${nat.mssClamped || 0} · PMTUD ${nat.fragNeededSent || 0}`],
+      ];
+      if (u.lastError) {
+        items.push(['二跳提示 / 错误', u.lastError]);
+      }
+      $('up-status-grid').innerHTML = items
+        .map(([k, v]) => `<div class="kv-item"><div class="kv-k">${escapeHTML(k)}</div><div class="kv-v">${escapeHTML(v)}</div></div>`)
+        .join('');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   function loadAll() {
     loadStatus();
     loadPeers();
     loadTLS();
     loadSettings();
     loadLogs();
+    loadUpstream();
   }
 
   function openPairingModal(peerId, peerName, pairing) {
@@ -285,6 +379,7 @@
       $(`tab-${tab}`).classList.add('active');
       if (tab === 'logs' || tab === 'settings') loadLogs();
       if (tab === 'tls') loadTLS();
+      if (tab === 'upstream') loadUpstream();
     });
   });
 
@@ -537,6 +632,75 @@
       $('set-new-token').value = '';
       showToast('服务端配置已保存并应用');
       loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Upstream / Dual-hop handlers
+  $('up-import-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const uri = $('up-uri-input').value.trim();
+      const enable = $('up-import-enable').checked;
+      const mtu = Number.parseInt($('up-import-mtu').value, 10) || 1380;
+      const allowPeerToPeer = $('up-import-p2p').checked;
+      await api('/api/upstream/import', {
+        method: 'POST',
+        json: { uri, enable, mtu, allowPeerToPeer },
+      });
+      $('up-uri-input').value = '';
+      showToast(enable ? '二跳配对码已导入并热切换为二跳级联模式' : '二跳配对码已保存（暂未启用）');
+      loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('up-toggle-btn').addEventListener('click', async () => {
+    const nextEnabled = !(latestUpstreamState && latestUpstreamState.enabled);
+    try {
+      await api('/api/upstream/toggle', { method: 'POST', json: { enabled: nextEnabled } });
+      showToast(nextEnabled ? '已热切换为二跳级联模式' : '已热切回单跳直连落地模式');
+      loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('up-sync-btn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/upstream/sync', { method: 'POST', json: {} });
+      showToast(`已同步二跳端口 -> UDP ${res.port || '--'} (Epoch #${res.epoch || 0})`);
+      loadUpstream();
+      loadLogs();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('up-clear-btn').addEventListener('click', async () => {
+    if (!window.confirm('确定清除二跳落地机配置并切回单跳直连模式？')) return;
+    try {
+      await api('/api/upstream', { method: 'DELETE' });
+      showToast('已清除二跳配置并恢复直连模式');
+      loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('up-settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const mtu = Number.parseInt($('up-set-mtu').value, 10) || 1380;
+      const allowPeerToPeer = $('up-set-p2p').checked;
+      await api('/api/upstream/settings', {
+        method: 'POST',
+        json: { mtu, allowPeerToPeer },
+      });
+      showToast('二跳转发参数已热更新');
+      loadUpstream();
     } catch (err) {
       showToast(err.message, true);
     }

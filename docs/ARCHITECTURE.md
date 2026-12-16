@@ -208,3 +208,50 @@ Windows 与 Android 数据面均运行在原生内核/TUN 通道（Windows `Wire
    - Windows 客户端始终对 WireGuardNT 驱动下发 `AllowedIPs = 0.0.0.0/0`（保证底层 Cryptokey 路由允许全网），实际分流完全由 Windows 路由表与本地 DNS 精准控制。
    - **Phase 1**：拉起 `wgx0` 时仅向系统下发 `10.254.0.0/24` 内网路由（此时整机普通上网完全不动）并发送握手脉冲。
    - **Phase 2**：在 5 秒内确认收到服务端有效握手后，再通过 `replaceInterfaceIPv4Routes` 一次性原子下发完整分流路由与虚拟网卡 DNS；若超时未通，则保持物理网络畅通并在 `safe_protected` 状态下后台自愈取号。
+
+---
+
+## 7. L3 级联二跳架构（Windows + Windows 双 WGX 串联）
+
+WGX 服务端原生支持 **单跳直连落地（`direct`）** 与 **二跳级联中转（`chained`）** 双模式热切换，且对现有 Windows / Android 客户端与二跳落地机保持 **零改动兼容**。
+
+### 7.1 为什么 Windows 一跳不能直接堆叠双 WireGuardNT 网卡？
+
+Windows IPv4 协议栈缺少 Linux `ip rule` 式源地址策略路由，且单台主机仅允许一条精确匹配子网的 `Windows NetNat`。若在一跳直接添加指向第二跳的 `0.0.0.0/0` 系统默认路由，会导致一跳的 RDP、客户端 `443` HTTPS 响应与客户端 WireGuard UDP 回包全部发生非对称路由黑洞，且多子网无法经由二跳 `WinNAT` 正常出网。
+
+### 7.2 进程内双 WireGuard + 状态化 L3 NAT 桥接设计
+
+启用二跳级联后，一跳 `wgx-server` 在进程内启动 `ChainedTunnelBackend`（[chain.go](file:///root/workspace/wgx/wgx/internal/server/chain.go) + [router.go](file:///root/workspace/wgx/wgx/pkg/chainnat/router.go)）：
+
+```mermaid
+flowchart LR
+    Cli["Windows / Android 客户端<br/>(零改动 · 标准 wgx://v1)"]
+    subgraph Hop1["一跳中转机 wgx-server (chained 模式)"]
+        H1_RV["一跳 HTTPS :443 会合点<br/>(独立 TLS + 4 层防风暴)"]
+        H1_Down["Downstream WG<br/>(独立动态 UDP 端口池)"]
+        H1_NAT["进程内状态化 L3 NAT 路由<br/>(TCP/UDP/ICMP + MSS 钳制 + PMTUD)"]
+        H1_Up["Upstream WG + 443 自愈监控<br/>(导入二跳 wgx://v1)"]
+        H1_RV -.->|"热改 ListenPort"| H1_Down
+        H1_Down <-->|"零系统调用内存 TUN"| H1_NAT
+        H1_NAT <-->|"零系统调用内存 TUN"| H1_Up
+    end
+    subgraph Hop2["二跳落地机 wgx-server (标准直连模式)"]
+        H2_RV["二跳 HTTPS :443 会合点"]
+        H2_WG["WireGuardNT + Windows NetNat"]
+        H2_RV -.-> H2_WG
+    end
+    Net["Internet"]
+
+    Cli <-->|"HTTPS :443 + WG UDP (一跳)"| H1_Down
+    Cli <-->|"HTTPS :443"| H1_RV
+    H1_Up <-->|"经一跳物理网卡直连二跳 443 + WG UDP"| H2_WG
+    H1_Up <-->|"HTTPS :443 自愈取号"| H2_RV
+    H2_WG <--> Net
+```
+
+核心工程保障：
+1. **零主机路由表修改**：一跳所有出站（二跳 443 会合、二跳 UDP）与入站（客户端 443/UDP、管理 RDP）均沿用 Windows 原本的物理路由表，绝不断网。
+2. **完整状态化 IPv4 SNAT/DNAT（[pkg/chainnat](file:///root/workspace/wgx/wgx/pkg/chainnat/router.go)）**：
+   - 将所有一跳客户端源 IP 统一映射为二跳分配给一跳的单播 IP，天然兼容二跳 `AllowedIPs = /32` 与 Windows `NetNat` 精确子网要求，且**一跳与二跳使用相同 `10.254.0.0/24` 网段也无冲突**。
+   - 完整实现 RFC 1624 增量校验和（TCP/UDP/ICMP + UDP 零校验和保留）、TCP SYN/SYN-ACK 自动 MSS 钳制（兼容偶/奇对齐选项）、超长 DF 包主动回发 ICMP Type 3 Code 4（Frag Needed）、回程 ICMP 差错内嵌头双向翻译（端到端 PMTUD / `tracert` 可用）以及虚拟网关 `10.254.0.1` ICMP Echo 应答。
+3. **两跳完全解耦自愈**：一跳通过 `SwitchableTunnelBackend` 保留完整的 4 层防风暴门控；同时内置与客户端同构的 `upstreamRendezvousClient` 对二跳 `443` 持续巡检，二跳换端口时一跳毫秒级热切换出口，客户端全程无感。

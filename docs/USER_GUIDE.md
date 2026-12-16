@@ -46,6 +46,16 @@
 - **防风暴参数**：全局冷却（默认 `300s`）、单设备冷却（默认 `30s`）、失效端口黑名单有效期（默认 `86400s` / 24 小时）、活跃 Peer 健康门控时间窗（默认 `60s`，只要池内有其他设备 60 秒内握过手，即拒绝单个掉线设备的全局换端口请求）。
 - **伪装页模板**：支持自定义未鉴权 `GET /` 展示的静态 HTML 模板（自动保留 `data-node`、`data-epoch`、`data-retry` 占位）。
 
+### 5. 二跳级联中转（L3 双 WGX 串联，客户端零改动）
+当需要将一台 Windows 服务器作为 **一跳中转机**、另一台 Windows 服务器作为 **二跳落地机** 时，两台机器安装同一份 `wgx-server.exe` 即可：
+
+1. **配置二跳落地机（Hop 2）**：按常规单跳模式部署 `wgx-server`，在「2. 设备管理」新建一台设备（例如 `hop1-relay`），复制其 **`wgx://v1/...`** 配对字符串。
+2. **配置一跳中转机（Hop 1）**：打开一跳的 Web 管理台 `http://127.0.0.1:19090` → 切到 **「5. 二跳级联」** → 粘贴二跳导出的 `wgx://v1/...` 配对码 → 保持勾选「导入后立即启用二跳级联模式」并提交（或在命令行运行 `wgx-server.exe upstream-import -uri "wgx://v1/..." -enable`）。
+3. **连接客户端**：所有 Windows / Android 客户端直接导入 **一跳** 导出的标准 `wgx://v1/...` 配对码，**无需升级或修改任何客户端**。
+   - **独立双跳防封**：客户端 ↔ 一跳使用一跳的 `443` 会合与动态 UDP 端口池；一跳 ↔ 二跳使用二跳的 `443` 会合与动态 UDP 端口池，任一跳触发端口轮换均由本跳自动自愈，互不干扰。
+   - **不改 Windows 路由表**：一跳在进程内通过状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 TCP MSS 钳制与 PMTUD）直连二跳 WGX 隧道，**绝不接管一跳本机默认路由，不会断开 RDP 或本地网络，也不与 NetNat 冲突**。
+   - **允许网段相同**：即便一跳和二跳都保持默认 `10.254.0.0/24` 子网，也完全不冲突；随时可在「5. 二跳级联」页面一键热切换二跳落地机或切回单跳直连模式，客户端无感。
+
 ---
 
 ## 二、Windows 客户端与纯 GUI 托盘（`wgx-client.exe` + `wgx-tray.exe`）
@@ -109,6 +119,7 @@ wgx-server run [-data DIR] [-no-tunnel] [-endpoint HOST] [-rv-listen ADDR] [-web
 wgx-server service run|install|uninstall [-data DIR]
 wgx-server status [-data DIR]
 wgx-server reset-token [-data DIR] [-token VALUE]
+wgx-server upstream-import -uri "wgx://v1/..." [-data DIR] [-enable] [-mtu 1380] [-p2p]
 
 # 客户端
 wgx-client run [-data DIR] [-no-tunnel] [-web-listen ADDR] [-tray]

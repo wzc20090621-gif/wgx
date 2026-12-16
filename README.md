@@ -30,6 +30,7 @@
   - 内嵌微软签名 `wireguard.dll`（WireGuardNT 内核态数据面）与本地 Web 管理台（`http://127.0.0.1:19090`）。
   - 原生 HTTPS `:443` 会合点：未鉴权 `GET /` 返回纯静态伪装状态页（`data-node=""`），`POST /` 使用 X25519 + 可选 PSK + HMAC-SHA256 验证客户端并下发当前 UDP 端口与纪元（`epoch`）。
   - 单一原子持久化 `state.json` + 进程内热修改 `ListenPort` + 自动维护 Windows `NetNat` 与防火墙规则。
+  - **L3 级联二跳中转模式（新增）**：同一份 `wgx-server.exe` 既可作单跳落地机，也可在「5. 二跳级联」粘贴二跳配对码一键热切换为**一跳中转机**——进程内双 WireGuard + 状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD），**客户端零改动、两跳各自独立 443 防封换端口、不改 Windows 路由表不断 RDP**。
 
 - **Windows 客户端与纯 GUI 托盘（`wgx-client.exe` + `wgx-tray.exe`）**
   - `WgxClient` Windows 服务开机以**待机（未连接）**状态驻留，零后台流量且绝不修改路由；通过系统托盘或浏览器即可免 UAC 一键开关。
@@ -93,8 +94,8 @@ flowchart LR
 ## 5 分钟快速上手（使用 Release 安装包）
 
 前往 [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) 下载对应安装包，并对照 `SHA256SUMS.txt` 校验文件指纹：
-- **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.1.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
-- **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.1.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
+- **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.2.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
+- **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.2.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
 - **Android 客户端**：`wgx-android-debug.apk`
 - 便携压缩包与独立可执行文件（高级/旁路迁移用）：`wgx-windows-bundle-amd64.zip`
 
@@ -104,7 +105,7 @@ flowchart LR
 
 确保云服务器安全组已放行 **TCP `443`** 与 **UDP `22000–22999`**：
 
-- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Server-Setup-v1.1.0-amd64.exe`**，在向导页填写公网 IP/域名与端口（默认 `443`；旁路共存可填 `8443`）即可自动完成服务注册、防火墙/NetNat 配置与启动；完成后自动弹出 `Admin Token` 并打开管理台。（静默部署支持：`/S /ENDPOINT=203.0.113.10 /PORT=443`）
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Server-Setup-v1.2.0-amd64.exe`**，在向导页填写公网 IP/域名与端口（默认 `443`；旁路共存可填 `8443`）即可自动完成服务注册、防火墙/NetNat 配置与启动；完成后自动弹出 `Admin Token` 并打开管理台。（静默部署支持：`/S /ENDPOINT=203.0.113.10 /PORT=443`）
 - **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**运行 PowerShell：
 
 ```powershell
@@ -118,7 +119,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 2. 安装 Windows 客户端（待机服务 + 开机自动四色托盘）
 
-- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Client-Setup-v1.1.0-amd64.exe`**，按向导完成即可（全用户开机自启托盘、免 PowerShell、支持「应用和功能」一键卸载；静默部署支持 `/S`、`/NOAUTOSTART`）。
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Client-Setup-v1.2.0-amd64.exe`**，按向导完成即可（全用户开机自启托盘、免 PowerShell、支持「应用和功能」一键卸载；静默部署支持 `/S`、`/NOAUTOSTART`）。
 - **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**打开 PowerShell 运行：
 
 ```powershell

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,13 +12,83 @@ import (
 	"wgx/pkg/wgnt"
 )
 
-// TunnelBackend abstracts the server WireGuard data plane so unit tests and --no-tunnel mode
-// can exercise rotation, active-peer gating, and Web APIs without requiring elevated drivers.
+// TunnelBackend abstracts the server WireGuard data plane so unit tests, --no-tunnel mode,
+// direct WireGuardNT mode, and L3 chained dual-WGX mode share the same control plane.
 type TunnelBackend interface {
 	ApplyConfig(cfg wgnt.DeviceConfig) error
 	UpdateListenPort(port uint16) error
 	Status() (wgnt.DeviceStatus, error)
 	Close() error
+}
+
+// SwitchableTunnelBackend delegates TunnelBackend calls to an active inner backend and
+// supports atomic hot-swapping between Direct mode and Chained Dual-WGX mode without
+// restarting the HTTPS rendezvous server or Web management UI.
+type SwitchableTunnelBackend struct {
+	mu    sync.RWMutex
+	inner TunnelBackend
+}
+
+// NewSwitchableTunnelBackend wraps initial in a SwitchableTunnelBackend.
+func NewSwitchableTunnelBackend(initial TunnelBackend) *SwitchableTunnelBackend {
+	return &SwitchableTunnelBackend{inner: initial}
+}
+
+// Current returns the currently active inner TunnelBackend.
+func (s *SwitchableTunnelBackend) Current() TunnelBackend {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.inner
+}
+
+// Replace atomically replaces the inner TunnelBackend and returns the previous backend.
+func (s *SwitchableTunnelBackend) Replace(next TunnelBackend) TunnelBackend {
+	s.mu.Lock()
+	prev := s.inner
+	s.inner = next
+	s.mu.Unlock()
+	return prev
+}
+
+func (s *SwitchableTunnelBackend) ApplyConfig(cfg wgnt.DeviceConfig) error {
+	s.mu.RLock()
+	inner := s.inner
+	defer s.mu.RUnlock()
+	if inner == nil {
+		return errors.New("tunnel backend is switching or closed")
+	}
+	return inner.ApplyConfig(cfg)
+}
+
+func (s *SwitchableTunnelBackend) UpdateListenPort(port uint16) error {
+	s.mu.RLock()
+	inner := s.inner
+	defer s.mu.RUnlock()
+	if inner == nil {
+		return errors.New("tunnel backend is switching or closed")
+	}
+	return inner.UpdateListenPort(port)
+}
+
+func (s *SwitchableTunnelBackend) Status() (wgnt.DeviceStatus, error) {
+	s.mu.RLock()
+	inner := s.inner
+	defer s.mu.RUnlock()
+	if inner == nil {
+		return wgnt.DeviceStatus{}, errors.New("tunnel backend is switching or closed")
+	}
+	return inner.Status()
+}
+
+func (s *SwitchableTunnelBackend) Close() error {
+	s.mu.Lock()
+	inner := s.inner
+	s.inner = nil
+	s.mu.Unlock()
+	if inner == nil {
+		return nil
+	}
+	return inner.Close()
 }
 
 // PortChecker reports whether a candidate UDP port appears free to bind.

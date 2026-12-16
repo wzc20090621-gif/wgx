@@ -27,20 +27,24 @@ type RuntimeOptions struct {
 	RendezvousListenOverride string
 	WebListenOverride        string
 	PortChecker              PortChecker
+	UpstreamTiming           UpstreamRendezvousTiming
 }
 
-// Runtime owns the full wgx-server lifecycle: state store, TLS manager, WireGuard tunnel,
-// NetNat manager, HTTPS rendezvous server, and local Web management UI.
+// Runtime owns the full wgx-server lifecycle: state store, TLS manager, WireGuard tunnel
+// (Direct WireGuardNT or L3 Chained Dual-WGX), NetNat manager, HTTPS rendezvous server,
+// and local Web management UI.
 type Runtime struct {
 	opts      RuntimeOptions
 	logs      *LogBuffer
 	store     *StateStore
 	tlsMgr    *tlsmanager.Manager
-	tunnel    TunnelBackend
+	tunnel    *SwitchableTunnelBackend
 	netNat    NetNatManager
 	rv        *RendezvousService
 	web       *WebServer
-	tunnelErr string
+
+	tunnelOpMu sync.Mutex
+	tunnelErr  string
 
 	netMu           sync.Mutex
 	boundRVAddr     string
@@ -113,40 +117,20 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		logs:   logs,
 		store:  store,
 		tlsMgr: tlsMgr,
-	}
-
-	devCfg, err := store.BuildDeviceConfig()
-	if err != nil {
-		return nil, err
+		tunnel: NewSwitchableTunnelBackend(nil),
 	}
 
 	if opts.NoTunnel {
-		memBackend, mErr := NewMemoryTunnelBackend(devCfg)
-		if mErr != nil {
-			return nil, mErr
-		}
-		rt.tunnel = memBackend
 		rt.netNat = &NoopNetNatManager{}
-		logs.Info("runtime", "running with in-memory tunnel backend (--no-tunnel)")
 	} else {
-		srvAddr, addrErr := store.ServerAddressPrefix()
-		if addrErr != nil {
-			return nil, addrErr
-		}
-		winBackend, wErr := openWindowsTunnelOrFallback(st, srvAddr, devCfg, logs)
-		if wErr != nil {
-			// Keep rendezvous + Web UI alive so operator can diagnose the driver error via UI.
-			rt.tunnelErr = wErr.Error()
-			logs.Error("tunnel", "WireGuardNT initialization failed: %v", wErr)
-			memFallback, _ := NewMemoryTunnelBackend(devCfg)
-			rt.tunnel = memFallback
-		} else {
-			rt.tunnel = winBackend
-		}
-		netNat := newPlatformNetNatManager(logs)
-		rt.netNat = netNat
-		nnStatus := netNat.Ensure(st.NetNatName, st.Subnet)
-		logs.Info("netnat", "status: %s", nnStatus.Message)
+		rt.netNat = newPlatformNetNatManager(logs)
+	}
+
+	if err := rt.ReconfigureTunnel(); err != nil {
+		return nil, err
+	}
+
+	if !opts.NoTunnel {
 		rvTarget := st.RendezvousListenAddr
 		if strings.TrimSpace(opts.RendezvousListenOverride) != "" {
 			rvTarget = strings.TrimSpace(opts.RendezvousListenOverride)
@@ -167,14 +151,151 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				syncFirewallIfSupported(portStart, portEnd, rvListenAddr, rt.logs)
 			}
 		},
-		GetTunnelError: func() string { return rt.tunnelErr },
+		GetTunnelError: func() string { return rt.getTunnelError() },
 		IsNoTunnel:     func() bool { return rt.opts.NoTunnel },
 		EffectiveRVAddr: func() string {
 			return rt.RendezvousAddr()
 		},
+		GetServerMode: func() string {
+			return rt.ServerMode()
+		},
+		GetUpstreamStatus: func() UpstreamStatusSnapshot {
+			return rt.UpstreamStatus()
+		},
+		OnUpstreamReconfigure: func() error {
+			return rt.ReconfigureTunnel()
+		},
+		OnUpstreamSettingsUpdated: func(mtu uint32, allowP2P bool) error {
+			return rt.ApplyUpstreamNATConfig(mtu, allowP2P)
+		},
+		OnUpstreamSync: func(ctx context.Context) (UpstreamLookupResult, error) {
+			return rt.SyncUpstream(ctx)
+		},
 	})
 
 	return rt, nil
+}
+
+func (rt *Runtime) getTunnelError() string {
+	rt.tunnelOpMu.Lock()
+	defer rt.tunnelOpMu.Unlock()
+	return rt.tunnelErr
+}
+
+// ServerMode returns "chained" when L3 dual-WGX second-hop mode is enabled, or "direct" otherwise.
+func (rt *Runtime) ServerMode() string {
+	st := rt.store.Snapshot()
+	if st.Upstream.Enabled && st.Upstream.Profile != nil {
+		return "chained"
+	}
+	return "direct"
+}
+
+// ReconfigureTunnel closes the previous data-plane backend (if any) and opens the backend
+// matching the persisted ServerState (Chained Dual-WGX when upstream.enabled is true,
+// Direct WireGuardNT + NetNat otherwise, or MemoryTunnelBackend in --no-tunnel mode).
+func (rt *Runtime) ReconfigureTunnel() error {
+	rt.tunnelOpMu.Lock()
+	defer rt.tunnelOpMu.Unlock()
+
+	st := rt.store.Snapshot()
+	devCfg, err := rt.store.BuildDeviceConfig()
+	if err != nil {
+		return err
+	}
+
+	if rt.opts.NoTunnel {
+		if cur, ok := rt.tunnel.Current().(*MemoryTunnelBackend); ok && cur != nil {
+			rt.tunnelErr = ""
+			return cur.ApplyConfig(devCfg)
+		}
+		memBackend, mErr := NewMemoryTunnelBackend(devCfg)
+		if mErr != nil {
+			return mErr
+		}
+		if prev := rt.tunnel.Replace(memBackend); prev != nil {
+			_ = prev.Close()
+		}
+		rt.tunnelErr = ""
+		rt.logs.Info("runtime", "running with in-memory tunnel backend (--no-tunnel)")
+		return nil
+	}
+
+	// Release current UDP socket / adapter cleanly before opening replacement backend.
+	if prev := rt.tunnel.Replace(nil); prev != nil {
+		_ = prev.Close()
+	}
+
+	srvAddr, addrErr := rt.store.ServerAddressPrefix()
+	if addrErr != nil {
+		return addrErr
+	}
+
+	if st.Upstream.Enabled && st.Upstream.Profile != nil {
+		chained, cErr := NewChainedTunnelBackend(ChainedOptions{
+			DownstreamSubnet:    srvAddr.Masked(),
+			DownstreamGatewayIP: srvAddr.Addr(),
+			DownstreamMTU:       st.MTU,
+			DownstreamConfig:    devCfg,
+			Upstream:            st.Upstream,
+			UpstreamTiming:      rt.opts.UpstreamTiming,
+			OnUpstreamPortChanged: func(port uint16, epoch int64) {
+				_ = rt.store.UpdateUpstreamEndpointState(port, epoch)
+			},
+			Logs: rt.logs,
+		})
+		if cErr != nil {
+			rt.tunnelErr = cErr.Error()
+			rt.logs.Error("chain", "failed to initialize L3 dual-WGX chained backend: %v", cErr)
+			memFallback, _ := NewMemoryTunnelBackend(devCfg)
+			rt.tunnel.Replace(memFallback)
+			return cErr
+		}
+		rt.tunnelErr = ""
+		rt.tunnel.Replace(chained)
+		return nil
+	}
+
+	winBackend, wErr := openWindowsTunnelOrFallback(st, srvAddr, devCfg, rt.logs)
+	if wErr != nil {
+		// Keep rendezvous + Web UI alive so operator can diagnose the driver error via UI.
+		rt.tunnelErr = wErr.Error()
+		rt.logs.Error("tunnel", "WireGuardNT initialization failed: %v", wErr)
+		memFallback, _ := NewMemoryTunnelBackend(devCfg)
+		rt.tunnel.Replace(memFallback)
+	} else {
+		rt.tunnelErr = ""
+		rt.tunnel.Replace(winBackend)
+	}
+	nnStatus := rt.netNat.Ensure(st.NetNatName, st.Subnet)
+	rt.logs.Info("netnat", "status: %s", nnStatus.Message)
+	return nil
+}
+
+// ApplyUpstreamNATConfig hot-updates the active chained router's MTU and peer-to-peer settings.
+func (rt *Runtime) ApplyUpstreamNATConfig(mtu uint32, allowP2P bool) error {
+	if chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend); ok && chained != nil {
+		return chained.UpdateNATConfig(mtu, allowP2P)
+	}
+	return nil
+}
+
+// SyncUpstream triggers an immediate read-only rendezvous lookup and handshake pulse against Hop 2.
+func (rt *Runtime) SyncUpstream(ctx context.Context) (UpstreamLookupResult, error) {
+	chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend)
+	if !ok || chained == nil {
+		return UpstreamLookupResult{}, errors.New("二跳级联模式当前未运行")
+	}
+	return chained.SyncUpstream(ctx)
+}
+
+// UpstreamStatus returns the live redacted status of Hop 2 upstream chaining.
+func (rt *Runtime) UpstreamStatus() UpstreamStatusSnapshot {
+	st := rt.store.Snapshot()
+	if chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend); ok && chained != nil {
+		return chained.UpstreamStatus(st.Upstream)
+	}
+	return BuildStaticUpstreamStatus(st.Upstream, rt.opts.NoTunnel)
 }
 
 // Start binds the HTTPS rendezvous listener, optional HTTP-01 challenge listener, and local Web UI listener.

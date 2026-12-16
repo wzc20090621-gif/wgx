@@ -30,6 +30,7 @@
   - Embeds Microsoft-signed `wireguard.dll` (**WireGuardNT**) and a localhost Web console (`http://127.0.0.1:19090`).
   - Native HTTPS `:443` decoy rendezvous endpoint: unauthenticated `GET /` serves a clean static HTML status page (`data-node=""`), while authenticated `POST /` (X25519 + optional PSK + HMAC-SHA256) returns the active UDP port and rotation `epoch`.
   - Atomic single-file `state.json` persistence, in-memory `ListenPort` hot-swaps, and automatic Windows `NetNat` + firewall provisioning.
+  - **L3 Chained Dual-Hop Mode (New)**: the same `wgx-server.exe` can hot-switch from direct exit mode to a Hop 1 relay by importing a Hop 2 `wgx://v1/...` URI in the Web UI — in-process dual WireGuard + stateful L3 NAT (TCP/UDP/ICMP, automatic TCP MSS clamping & PMTUD) with **zero client changes, independent 443 port rotation on both hops, and zero host routing table changes**.
 
 - **Windows Client Service & Pure-GUI Tray (`wgx-client.exe` + `wgx-tray.exe`)**
   - `WgxClient` boots in **standby (disconnected)** mode with zero route mutations until you connect; control daily connections from the tray or browser with **no UAC prompts**.
@@ -93,8 +94,8 @@ flowchart LR
 ## 5-Minute Quickstart (Release Installers)
 
 Download the installers from [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) and verify against `SHA256SUMS.txt`:
-- **Windows Client (Recommended)**: `WGX-Client-Setup-v1.1.0-amd64.exe` (native GUI setup, no PowerShell required, standard Apps & Features uninstaller)
-- **Windows Server (Recommended)**: `WGX-Server-Setup-v1.1.0-amd64.exe` (native GUI setup with Endpoint/Port wizard and standard uninstaller)
+- **Windows Client (Recommended)**: `WGX-Client-Setup-v1.2.0-amd64.exe` (native GUI setup, no PowerShell required, standard Apps & Features uninstaller)
+- **Windows Server (Recommended)**: `WGX-Server-Setup-v1.2.0-amd64.exe` (native GUI setup with Endpoint/Port wizard and standard uninstaller)
 - **Android Client**: `wgx-android-debug.apk`
 - Portable archive / scripts: `wgx-windows-bundle-amd64.zip`
 
@@ -104,7 +105,7 @@ Download the installers from [GitHub Releases](https://github.com/wzc20090621-gi
 
 Allow **TCP `443`** and **UDP `22000–22999`** in your firewall/security group:
 
-- **Option A (Recommended GUI Installer)**: Run **`WGX-Server-Setup-v1.1.0-amd64.exe`**, enter your Public Endpoint and Rendezvous Port (`443` default, or `8443` for side-by-side), and complete the wizard. Silent deploy: `/S /ENDPOINT=203.0.113.10 /PORT=443`.
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Server-Setup-v1.2.0-amd64.exe`**, enter your Public Endpoint and Rendezvous Port (`443` default, or `8443` for side-by-side), and complete the wizard. Silent deploy: `/S /ENDPOINT=203.0.113.10 /PORT=443`.
 - **Option B (Portable PowerShell Script)**: Extract `wgx-windows-bundle-amd64.zip` and run in **Administrator PowerShell**:
 
 ```powershell
@@ -116,7 +117,7 @@ Open `http://127.0.0.1:19090` on the server, sign in with the printed `Admin Tok
 
 ### 2. Windows Client & Pure-GUI Tray (`WGX-Client-Setup` / `wgx-client.exe`)
 
-- **Option A (Recommended GUI Installer)**: Run **`WGX-Client-Setup-v1.1.0-amd64.exe`** (no PowerShell needed; supports silent install `/S` and `/NOAUTOSTART`).
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Client-Setup-v1.2.0-amd64.exe`** (no PowerShell needed; supports silent install `/S` and `/NOAUTOSTART`).
 - **Option B (Portable PowerShell Script)**: Run in **Administrator PowerShell**:
 
 ```powershell

@@ -50,6 +50,7 @@
         <button class="nav-item" data-tab="peers" type="button">2. 设备管理</button>
         <button class="nav-item" data-tab="tls" type="button">3. 证书中心</button>
         <button class="nav-item" data-tab="settings" type="button">4. 端口与安全</button>
+        <button class="nav-item" data-tab="upstream" type="button">5. 二跳级联</button>
       </nav>
 
       <main class="content">
@@ -81,7 +82,7 @@
               <div class="stat-sub" id="ov-traffic">流量 RX -- / TX --</div>
             </div>
             <div class="stat-card">
-              <div class="stat-label">WireGuardNT 驱动状态</div>
+              <div class="stat-label">数据面 / 转发模式</div>
               <div class="stat-value" id="ov-tunnel-state">--</div>
               <div class="stat-sub" id="ov-netnat">NetNat: --</div>
             </div>
@@ -346,6 +347,82 @@
               <button id="refresh-logs-btn" class="btn btn-ghost" type="button">刷新日志</button>
             </div>
             <div id="logs-box" class="logs-box"></div>
+          </div>
+        </section>
+
+        <!-- Tab 5: Upstream / Dual-Hop Chaining -->
+        <section id="tab-upstream" class="tab-panel">
+          <div class="section-head">
+            <h2>二跳级联中转 (L3 双 WGX 串联)</h2>
+            <div class="actions">
+              <button id="up-toggle-btn" class="btn btn-primary" type="button">启用二跳级联</button>
+              <button id="up-sync-btn" class="btn btn-ghost" type="button">立即同步二跳端口</button>
+              <button id="up-clear-btn" class="btn btn-danger" type="button">清除二跳配置</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>工作原理与零改动说明</h3>
+            <p class="hint" style="margin-top:0">
+              启用二跳级联后，本机（一跳中转机）继续使用独立的 <code>443</code> 会合点与 UDP 动态端口池服务所有 Windows / Android 客户端（<strong>客户端零改动、无需重扫配对码</strong>）；收到客户端数据包后在进程内经状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD）直接转入第二跳 WGX 隧道发往落地机。全程<strong>不修改本机 Windows 路由表</strong>，不会中断 RDP 或本地网络，且即使一跳与二跳使用相同 <code>10.254.0.0/24</code> 网段也完全不冲突。
+            </p>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>当前二跳运行状态</h3>
+              <span id="up-state-pill" class="pill pill-muted">未启用</span>
+            </div>
+            <div class="kv-grid" id="up-status-grid"></div>
+          </div>
+
+          <div class="panel">
+            <h3>导入 / 更换二跳落地机配对码</h3>
+            <p class="hint" style="margin-top:0">
+              在二跳落地机的 <code>wgx-server</code> 控制台「2. 设备管理」新建一台设备（例如 <code>hop1-relay</code>），复制其 <code>wgx://v1/...</code> 配对字符串粘贴到下方即可串联。
+            </p>
+            <form id="up-import-form" class="stack top-gap">
+              <label class="field">
+                <span>二跳落地机配对码 (<code>wgx://v1/...</code>)</span>
+                <textarea id="up-uri-input" rows="4" placeholder="粘贴二跳 wgx-server 导出的 wgx://v1/... 配对字符串" required></textarea>
+              </label>
+              <div class="row-3">
+                <label class="field">
+                  <span>上游隧道 MTU (默认 1380，自动钳制 TCP MSS)</span>
+                  <input id="up-import-mtu" type="number" min="576" max="1500" value="1380">
+                </label>
+                <label class="check-label align-end">
+                  <input id="up-import-enable" type="checkbox" checked>
+                  导入后立即启用二跳级联模式
+                </label>
+                <label class="check-label align-end">
+                  <input id="up-import-p2p" type="checkbox">
+                  允许一跳下属设备间互相通信 (P2P)
+                </label>
+              </div>
+              <div class="actions">
+                <button type="submit" class="btn btn-primary">导入二跳配对码并热生效</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <h3>二跳转发参数设置</h3>
+            <form id="up-settings-form" class="stack">
+              <div class="row-2">
+                <label class="field">
+                  <span>上游隧道 MTU（576–1500，建议 1380 兼顾云厂商 VPC 与 PPPoE）</span>
+                  <input id="up-set-mtu" type="number" min="576" max="1500" value="1380" required>
+                </label>
+                <label class="check-label align-end">
+                  <input id="up-set-p2p" type="checkbox">
+                  允许一跳下属设备间互相通信（Peer-to-Peer）
+                </label>
+              </div>
+              <div class="actions">
+                <button type="submit" class="btn btn-ghost">仅保存二跳参数</button>
+              </div>
+            </form>
           </div>
         </section>
       </main>

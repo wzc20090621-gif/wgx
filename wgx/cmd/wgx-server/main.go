@@ -40,6 +40,8 @@ func execute(args []string) error {
 		return cmdStatus(args[1:])
 	case "reset-token":
 		return cmdResetToken(args[1:])
+	case "upstream-import":
+		return cmdUpstreamImport(args[1:])
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
@@ -97,6 +99,9 @@ func cmdRun(args []string) error {
 	fmt.Printf(" WG Listen Port : %d/udp (epoch=%d)\n", st.CurrentPort, st.Epoch)
 	if *noTunnel {
 		fmt.Println(" Tunnel Mode    : --no-tunnel (in-memory mock)")
+	} else if st.Upstream.Enabled && st.Upstream.Profile != nil {
+		fmt.Printf(" Tunnel Mode    : L3 Chained Dual-WGX -> %s (%s:%d, mtu=%d)\n",
+			st.Upstream.Profile.Name, st.Upstream.Profile.Endpoint, st.Upstream.LastPort, st.Upstream.MTU)
 	} else {
 		fmt.Printf(" Tunnel Adapter : %s (%s)\n", st.InterfaceName, st.Subnet)
 	}
@@ -177,6 +182,46 @@ func cmdStatus(args []string) error {
 	fmt.Printf("Web UI URL       : http://%s\n", st.WebListenAddr)
 	fmt.Printf("Admin Token      : %s\n", st.AdminToken)
 	fmt.Printf("Peers Configured : %d\n", len(st.Peers))
+	if st.Upstream.Enabled && st.Upstream.Profile != nil {
+		fmt.Printf("Server Mode      : chained (L3 dual-WGX -> %s @ %s:%d, mtu=%d)\n",
+			st.Upstream.Profile.Name, st.Upstream.Profile.Endpoint, st.Upstream.LastPort, st.Upstream.MTU)
+	} else if st.Upstream.Profile != nil {
+		fmt.Printf("Server Mode      : direct (Hop 2 %s configured but disabled)\n", st.Upstream.Profile.Endpoint)
+	} else {
+		fmt.Println("Server Mode      : direct (single-hop exit)")
+	}
+	return nil
+}
+
+func cmdUpstreamImport(args []string) error {
+	fs := flag.NewFlagSet("upstream-import", flag.ContinueOnError)
+	dataDir := fs.String("data", defaultDataDir(), "server state and certificate directory")
+	uri := fs.String("uri", "", "Hop 2 wgx://v1/... pairing URI")
+	enable := fs.Bool("enable", true, "enable L3 chained dual-WGX mode immediately")
+	mtu := fs.Uint("mtu", 1380, "upstream tunnel MTU (576..65535)")
+	p2p := fs.Bool("p2p", false, "allow peer-to-peer forwarding between Hop 1 clients")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*uri) == "" {
+		return errors.New("-uri is required (paste Hop 2 wgx://v1/... pairing string)")
+	}
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		return err
+	}
+	store, _, err := server.OpenStateStore(filepath.Join(absData, "state.json"))
+	if err != nil {
+		return err
+	}
+	allowP2P := *p2p
+	up, err := store.ImportUpstreamURI(*uri, *enable, uint32(*mtu), &allowP2P)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Imported Hop 2 upstream profile %q (%s:%d, enabled=%v, mtu=%d)\n",
+		up.Profile.Name, up.Profile.Endpoint, up.Profile.Port, up.Enabled, up.MTU)
+	fmt.Println("Note: if WgxServer service is already running, restart it or import via the Web UI for zero-downtime hot switch.")
 	return nil
 }
 
@@ -222,5 +267,6 @@ Usage:
   wgx-server service uninstall
   wgx-server status [-data DIR]
   wgx-server reset-token [-data DIR] [-token VALUE]
+  wgx-server upstream-import -uri "wgx://v1/..." [-data DIR] [-enable] [-mtu 1380] [-p2p]
 `)
 }

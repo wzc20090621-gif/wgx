@@ -34,7 +34,33 @@ const (
 	defaultRendezvousListen   = ":8443"
 	defaultWebListen          = "127.0.0.1:19090"
 	defaultNetNatName         = "WgxNat"
+	defaultUpstreamMTU        = 1380
 )
+
+// UpstreamConfig stores persisted L3 chained second-hop (二跳级联) settings.
+// When Enabled is true and Profile is present, wgx-server terminates downstream client
+// WGX sessions and forwards decrypted IPv4 traffic via an in-process stateful NAT router
+// into an upstream WGX tunnel to Hop 2 without modifying the host OS routing table.
+type UpstreamConfig struct {
+	Enabled         bool                  `json:"enabled"`
+	Profile         *proto.PairingPayload `json:"profile,omitempty"`
+	LastPort        uint16                `json:"lastPort,omitempty"`
+	LastEpoch       int64                 `json:"lastEpoch,omitempty"`
+	MTU             uint32                `json:"mtu,omitempty"`
+	AllowPeerToPeer bool                  `json:"allowPeerToPeer"`
+}
+
+// Clone returns a deep copy of u.
+func (u UpstreamConfig) Clone() UpstreamConfig {
+	cp := u
+	if u.Profile != nil {
+		p := *u.Profile
+		p.DNS = append([]string(nil), u.Profile.DNS...)
+		p.Pins = append([]string(nil), u.Profile.Pins...)
+		cp.Profile = &p
+	}
+	return cp
+}
 
 // TLSState stores persisted TLS configuration matching tlsmanager.Config.
 type TLSState struct {
@@ -96,6 +122,7 @@ type ServerState struct {
 	DNS                  []string          `json:"dns"`
 	DefaultRouteMode     proto.RouteMode   `json:"defaultRouteMode"`
 	NetNatName           string            `json:"netNatName"`
+	Upstream             UpstreamConfig    `json:"upstream,omitempty"`
 	Peers                []PeerRecord      `json:"peers"`
 }
 
@@ -105,6 +132,7 @@ func (s ServerState) Clone() ServerState {
 	cp.BlockedPorts = append([]uint16(nil), s.BlockedPorts...)
 	cp.DNS = append([]string(nil), s.DNS...)
 	cp.TLS.SelfSignedHosts = append([]string(nil), s.TLS.SelfSignedHosts...)
+	cp.Upstream = s.Upstream.Clone()
 	if s.BadPorts != nil {
 		cp.BadPorts = make(map[uint16]int64, len(s.BadPorts))
 		for k, v := range s.BadPorts {
@@ -224,7 +252,12 @@ func newDefaultState() (ServerState, error) {
 		DNS:              []string{"1.1.1.1", "8.8.8.8"},
 		DefaultRouteMode: proto.RouteModeExcludeLAN,
 		NetNatName:       defaultNetNatName,
-		Peers:            []PeerRecord{},
+		Upstream: UpstreamConfig{
+			Enabled:         false,
+			MTU:             defaultUpstreamMTU,
+			AllowPeerToPeer: false,
+		},
+		Peers: []PeerRecord{},
 	}
 	return st, nil
 }
@@ -327,6 +360,21 @@ func applyStateDefaults(st *ServerState) error {
 	}
 	if strings.TrimSpace(st.NetNatName) == "" {
 		st.NetNatName = defaultNetNatName
+	}
+	if st.Upstream.MTU == 0 {
+		st.Upstream.MTU = defaultUpstreamMTU
+	} else if st.Upstream.MTU < 576 || st.Upstream.MTU > 65535 {
+		return fmt.Errorf("invalid upstream MTU %d (want 576..65535)", st.Upstream.MTU)
+	}
+	if st.Upstream.Profile != nil {
+		if err := st.Upstream.Profile.Validate(); err != nil {
+			return fmt.Errorf("invalid upstream pairing profile: %w", err)
+		}
+		if st.Upstream.LastPort == 0 {
+			st.Upstream.LastPort = st.Upstream.Profile.Port
+		}
+	} else {
+		st.Upstream.Enabled = false
 	}
 	if st.Peers == nil {
 		st.Peers = []PeerRecord{}
@@ -679,6 +727,102 @@ func (s *StateStore) ResetAdminToken(custom string) (string, error) {
 		return nil
 	})
 	return tok, err
+}
+
+// ImportUpstreamURI validates a Hop 2 wgx://v1/... pairing URI and saves it into UpstreamConfig.
+func (s *StateStore) ImportUpstreamURI(uri string, enable bool, mtu uint32, allowP2P *bool) (UpstreamConfig, error) {
+	payload, err := proto.DecodePairing(uri)
+	if err != nil {
+		return UpstreamConfig{}, fmt.Errorf("invalid upstream pairing URI: %w", err)
+	}
+	if mtu != 0 && (mtu < 576 || mtu > 65535) {
+		return UpstreamConfig{}, fmt.Errorf("upstream MTU must be between 576 and 65535 (got %d)", mtu)
+	}
+
+	var updated UpstreamConfig
+	_, err = s.Update(func(st *ServerState) error {
+		if strings.EqualFold(payload.ServerPublicKey, st.ServerPublicKey) {
+			return errors.New("upstream pairing points to this server's own public key (self-loop rejected)")
+		}
+		p := payload
+		st.Upstream.Profile = &p
+		st.Upstream.LastPort = p.Port
+		st.Upstream.LastEpoch = 0
+		st.Upstream.Enabled = enable
+		if mtu != 0 {
+			st.Upstream.MTU = mtu
+		} else if st.Upstream.MTU == 0 {
+			st.Upstream.MTU = defaultUpstreamMTU
+		}
+		if allowP2P != nil {
+			st.Upstream.AllowPeerToPeer = *allowP2P
+		}
+		updated = st.Upstream.Clone()
+		return nil
+	})
+	return updated, err
+}
+
+// SetUpstreamEnabled enables or disables L3 chained second-hop mode.
+func (s *StateStore) SetUpstreamEnabled(enabled bool) (UpstreamConfig, error) {
+	var updated UpstreamConfig
+	_, err := s.Update(func(st *ServerState) error {
+		if enabled && st.Upstream.Profile == nil {
+			return errors.New("no upstream Hop 2 pairing profile imported yet")
+		}
+		st.Upstream.Enabled = enabled
+		updated = st.Upstream.Clone()
+		return nil
+	})
+	return updated, err
+}
+
+// UpdateUpstreamSettings updates mutable upstream parameters (MTU and peer-to-peer policy).
+func (s *StateStore) UpdateUpstreamSettings(mtu uint32, allowP2P bool) (UpstreamConfig, error) {
+	if mtu == 0 {
+		mtu = defaultUpstreamMTU
+	}
+	if mtu < 576 || mtu > 65535 {
+		return UpstreamConfig{}, fmt.Errorf("upstream MTU must be between 576 and 65535 (got %d)", mtu)
+	}
+	var updated UpstreamConfig
+	_, err := s.Update(func(st *ServerState) error {
+		st.Upstream.MTU = mtu
+		st.Upstream.AllowPeerToPeer = allowP2P
+		updated = st.Upstream.Clone()
+		return nil
+	})
+	return updated, err
+}
+
+// UpdateUpstreamEndpointState records the latest negotiated Hop 2 UDP port and epoch.
+func (s *StateStore) UpdateUpstreamEndpointState(port uint16, epoch int64) error {
+	if port == 0 {
+		return nil
+	}
+	_, err := s.Update(func(st *ServerState) error {
+		if st.Upstream.Profile == nil {
+			return nil
+		}
+		st.Upstream.LastPort = port
+		if epoch > 0 {
+			st.Upstream.LastEpoch = epoch
+		}
+		return nil
+	})
+	return err
+}
+
+// ClearUpstream disables chained mode and removes the stored Hop 2 pairing profile.
+func (s *StateStore) ClearUpstream() error {
+	_, err := s.Update(func(st *ServerState) error {
+		st.Upstream.Enabled = false
+		st.Upstream.Profile = nil
+		st.Upstream.LastPort = 0
+		st.Upstream.LastEpoch = 0
+		return nil
+	})
+	return err
 }
 
 // BuildPairingPayload constructs a validated proto.PairingPayload for the named peer.

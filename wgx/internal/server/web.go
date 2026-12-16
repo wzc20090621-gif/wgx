@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -35,11 +36,16 @@ const (
 
 // WebHooks allows the runtime orchestrator to react to configuration changes triggered from the Web UI.
 type WebHooks struct {
-	OnRendezvousRebind func(rvListenAddr, httpChallengeAddr string) error
-	OnFirewallSync     func(portStart, portEnd uint16, rvListenAddr string)
-	GetTunnelError     func() string
-	IsNoTunnel         func() bool
-	EffectiveRVAddr    func() string
+	OnRendezvousRebind        func(rvListenAddr, httpChallengeAddr string) error
+	OnFirewallSync            func(portStart, portEnd uint16, rvListenAddr string)
+	GetTunnelError            func() string
+	IsNoTunnel                func() bool
+	EffectiveRVAddr           func() string
+	GetServerMode             func() string
+	GetUpstreamStatus         func() UpstreamStatusSnapshot
+	OnUpstreamReconfigure     func() error
+	OnUpstreamSettingsUpdated func(mtu uint32, allowP2P bool) error
+	OnUpstreamSync            func(ctx context.Context) (UpstreamLookupResult, error)
 }
 
 // WebServer serves the embedded management SPA and authenticated JSON REST API.
@@ -119,6 +125,13 @@ func (w *WebServer) buildMux() *http.ServeMux {
 	mux.Handle("POST /api/rotate", w.requireAuth(w.handleForceRotate))
 	mux.Handle("POST /api/netnat/ensure", w.requireAuth(w.handleEnsureNetNat))
 	mux.Handle("GET /api/logs", w.requireAuth(w.handleGetLogs))
+
+	mux.Handle("GET /api/upstream", w.requireAuth(w.handleGetUpstream))
+	mux.Handle("POST /api/upstream/import", w.requireAuth(w.handleImportUpstream))
+	mux.Handle("POST /api/upstream/toggle", w.requireAuth(w.handleToggleUpstream))
+	mux.Handle("POST /api/upstream/settings", w.requireAuth(w.handleUpstreamSettings))
+	mux.Handle("POST /api/upstream/sync", w.requireAuth(w.handleSyncUpstream))
+	mux.Handle("DELETE /api/upstream", w.requireAuth(w.handleClearUpstream))
 	return mux
 }
 
@@ -308,6 +321,20 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		noTunnel = w.hooks.IsNoTunnel()
 	}
 
+	serverMode := "direct"
+	if w.hooks.GetServerMode != nil {
+		serverMode = w.hooks.GetServerMode()
+	} else if st.Upstream.Enabled && st.Upstream.Profile != nil {
+		serverMode = "chained"
+	}
+
+	var upstreamSnap UpstreamStatusSnapshot
+	if w.hooks.GetUpstreamStatus != nil {
+		upstreamSnap = w.hooks.GetUpstreamStatus()
+	} else {
+		upstreamSnap = BuildStaticUpstreamStatus(st.Upstream, noTunnel)
+	}
+
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"interfaceName":        st.InterfaceName,
 		"subnet":               st.Subnet,
@@ -337,6 +364,8 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		"tls":                  w.tlsMgr.Info(),
 		"activePins":           w.tlsMgr.ActivePins(),
 		"netNat":               w.netNat.Status(st.NetNatName, st.Subnet),
+		"serverMode":           serverMode,
+		"upstream":             upstreamSnap,
 		"noTunnel":             noTunnel,
 		"tunnelError":          tunnelErr,
 	})
@@ -1024,6 +1053,157 @@ func (w *WebServer) handleGetLogs(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"entries": w.logs.Entries(limit),
 	})
+}
+
+func (w *WebServer) currentUpstreamSnapshot() UpstreamStatusSnapshot {
+	if w.hooks.GetUpstreamStatus != nil {
+		return w.hooks.GetUpstreamStatus()
+	}
+	noTunnel := w.hooks.IsNoTunnel != nil && w.hooks.IsNoTunnel()
+	return BuildStaticUpstreamStatus(w.store.Snapshot().Upstream, noTunnel)
+}
+
+func (w *WebServer) handleGetUpstream(rw http.ResponseWriter, _ *http.Request) {
+	writeJSON(rw, http.StatusOK, w.currentUpstreamSnapshot())
+}
+
+func (w *WebServer) handleImportUpstream(rw http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URI             string `json:"uri"`
+		Enable          *bool  `json:"enable"`
+		MTU             uint32 `json:"mtu"`
+		AllowPeerToPeer *bool  `json:"allowPeerToPeer"`
+	}
+	if err := decodeJSONBody(rw, r, &req); err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	enable := true
+	if req.Enable != nil {
+		enable = *req.Enable
+	}
+
+	prev := w.store.Snapshot().Upstream
+	updated, err := w.store.ImportUpstreamURI(req.URI, enable, req.MTU, req.AllowPeerToPeer)
+	if err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if w.hooks.OnUpstreamReconfigure != nil && (updated.Enabled || prev.Enabled) {
+		if recErr := w.hooks.OnUpstreamReconfigure(); recErr != nil {
+			_, _ = w.store.Update(func(cur *ServerState) error {
+				cur.Upstream = prev.Clone()
+				return nil
+			})
+			_ = w.hooks.OnUpstreamReconfigure()
+			writeError(rw, http.StatusBadRequest, fmt.Sprintf("apply upstream chained mode failed: %v", recErr))
+			return
+		}
+	}
+
+	if w.logs != nil {
+		w.logs.Info("upstream", "imported Hop 2 profile %q (%s:%d, enabled=%v, mtu=%d)",
+			updated.Profile.Name, updated.Profile.Endpoint, updated.Profile.Port, updated.Enabled, updated.MTU)
+	}
+	writeJSON(rw, http.StatusOK, w.currentUpstreamSnapshot())
+}
+
+func (w *WebServer) handleToggleUpstream(rw http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeOptionalJSONBody(rw, r, &req); err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	prev := w.store.Snapshot().Upstream
+	target := !prev.Enabled
+	if req.Enabled != nil {
+		target = *req.Enabled
+	}
+
+	updated, err := w.store.SetUpstreamEnabled(target)
+	if err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if updated.Enabled != prev.Enabled && w.hooks.OnUpstreamReconfigure != nil {
+		if recErr := w.hooks.OnUpstreamReconfigure(); recErr != nil {
+			_, _ = w.store.Update(func(cur *ServerState) error {
+				cur.Upstream = prev.Clone()
+				return nil
+			})
+			_ = w.hooks.OnUpstreamReconfigure()
+			writeError(rw, http.StatusBadRequest, fmt.Sprintf("switch server tunnel mode failed: %v", recErr))
+			return
+		}
+	}
+
+	if w.logs != nil {
+		w.logs.Info("upstream", "switched server mode to %s", map[bool]string{true: "chained (二跳级联)", false: "direct (直连落地)"}[updated.Enabled])
+	}
+	writeJSON(rw, http.StatusOK, w.currentUpstreamSnapshot())
+}
+
+func (w *WebServer) handleUpstreamSettings(rw http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MTU             uint32 `json:"mtu"`
+		AllowPeerToPeer bool   `json:"allowPeerToPeer"`
+	}
+	if err := decodeJSONBody(rw, r, &req); err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := w.store.UpdateUpstreamSettings(req.MTU, req.AllowPeerToPeer)
+	if err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	if w.hooks.OnUpstreamSettingsUpdated != nil {
+		if err := w.hooks.OnUpstreamSettingsUpdated(updated.MTU, updated.AllowPeerToPeer); err != nil {
+			writeError(rw, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if w.logs != nil {
+		w.logs.Info("upstream", "updated chained router settings (mtu=%d, allowPeerToPeer=%v)", updated.MTU, updated.AllowPeerToPeer)
+	}
+	writeJSON(rw, http.StatusOK, w.currentUpstreamSnapshot())
+}
+
+func (w *WebServer) handleSyncUpstream(rw http.ResponseWriter, r *http.Request) {
+	if w.hooks.OnUpstreamSync == nil {
+		writeError(rw, http.StatusBadRequest, "upstream sync is unavailable")
+		return
+	}
+	res, err := w.hooks.OnUpstreamSync(r.Context())
+	if err != nil {
+		writeError(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(rw, http.StatusOK, res)
+}
+
+func (w *WebServer) handleClearUpstream(rw http.ResponseWriter, _ *http.Request) {
+	prev := w.store.Snapshot().Upstream
+	if err := w.store.ClearUpstream(); err != nil {
+		writeError(rw, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if prev.Enabled && w.hooks.OnUpstreamReconfigure != nil {
+		if recErr := w.hooks.OnUpstreamReconfigure(); recErr != nil {
+			writeError(rw, http.StatusInternalServerError, fmt.Sprintf("restore direct tunnel failed: %v", recErr))
+			return
+		}
+	}
+	if w.logs != nil {
+		w.logs.Info("upstream", "cleared Hop 2 upstream configuration and restored direct mode")
+	}
+	writeJSON(rw, http.StatusOK, w.currentUpstreamSnapshot())
 }
 
 func constantTimeEqual(a, b string) bool {

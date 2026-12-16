@@ -21,43 +21,6 @@ const (
 	ticksPerSecond          uint64 = 10_000_000
 )
 
-// DeviceConfig describes a full WireGuardNT adapter configuration.
-type DeviceConfig struct {
-	PrivateKey proto.Key
-	ListenPort uint16
-	Peers      []PeerConfig
-}
-
-// PeerConfig describes one WireGuard peer.
-type PeerConfig struct {
-	PublicKey           proto.Key
-	PresharedKey        proto.Key
-	Endpoint            *netip.AddrPort
-	PersistentKeepalive uint16
-	AllowedIPs          []netip.Prefix
-}
-
-// DeviceStatus is a Go-friendly snapshot of driver.Adapter.Configuration().
-type DeviceStatus struct {
-	ListenPort uint16
-	PublicKey  proto.Key
-	Peers      []PeerStatus
-}
-
-// PeerStatus holds runtime statistics and state for a single WireGuard peer.
-type PeerStatus struct {
-	PublicKey           proto.Key
-	HasPresharedKey     bool
-	HasEndpoint         bool
-	Endpoint            netip.AddrPort
-	PersistentKeepalive uint16
-	TxBytes             uint64
-	RxBytes             uint64
-	LastHandshake       time.Time
-	HasHandshake        bool
-	AllowedIPs          []netip.Prefix
-}
-
 // Adapter wraps driver.Adapter with convenience methods for wgx server and client services.
 type Adapter struct {
 	raw *driver.Adapter

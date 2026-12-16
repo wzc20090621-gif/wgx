@@ -90,8 +90,8 @@ LangString MSG_ADMIN_REQUIRED ${LANG_ENGLISH}     "Administrator privileges are 
 LangString MSG_WELCOME_TITLE ${LANG_SIMPCHINESE} "欢迎安装 WGX 服务端 ${APP_VERSION}"
 LangString MSG_WELCOME_TITLE ${LANG_ENGLISH}     "Welcome to WGX Server ${APP_VERSION} Setup"
 
-LangString MSG_WELCOME_TEXT ${LANG_SIMPCHINESE} "本向导将在您的 Windows 服务器上安装单文件自包含 WGX 服务端。$\r$\n$\r$\n• 内置签名 WireGuardNT 驱动、HTTPS 会合点与本地 Web 管理台$\r$\n• 启动时自动配置 Windows 防火墙与 NetNat (10.254.0.0/24)$\r$\n• 支持全新部署（默认监听 443）或旁路共存（如 8443）$\r$\n• 支持覆盖升级并完整保留设备密钥与 TLS 证书$\r$\n$\r$\n请确保云服务器安全组已放行 TCP 443 与 UDP 22000-22999。"
-LangString MSG_WELCOME_TEXT ${LANG_ENGLISH}     "This wizard installs the self-contained WGX Server on Windows.$\r$\n$\r$\n• Embedded signed WireGuardNT driver, HTTPS rendezvous & local Web UI$\r$\n• Automatically maintains Windows Firewall rules and NetNat (10.254.0.0/24)$\r$\n• Supports fresh install (default port 443) or side-by-side port (e.g. 8443)$\r$\n• Preserves existing peers, keys, and TLS certificates on upgrade$\r$\n$\r$\nEnsure your cloud security group allows TCP 443 and UDP 22000-22999."
+LangString MSG_WELCOME_TEXT ${LANG_SIMPCHINESE} "本向导将在您的 Windows 服务器上安装单文件自包含 WGX 服务端。$\r$\n$\r$\n• 内置签名 WireGuardNT 驱动、HTTPS 会合点、L3 二跳级联引擎与本地 Web 管理台$\r$\n• 启动时自动配置 Windows 防火墙与 NetNat (10.254.0.0/24)$\r$\n• 支持单跳落地、二跳级联中转（客户端零改动）及旁路共存$\r$\n• 支持覆盖升级并完整保留设备密钥、二跳配置与 TLS 证书$\r$\n$\r$\n请确保云服务器安全组已放行 TCP 443 与 UDP 22000-22999。"
+LangString MSG_WELCOME_TEXT ${LANG_ENGLISH}     "This wizard installs the self-contained WGX Server on Windows.$\r$\n$\r$\n• Embedded signed WireGuardNT driver, HTTPS rendezvous, L3 dual-hop chaining & local Web UI$\r$\n• Automatically maintains Windows Firewall rules and NetNat (10.254.0.0/24)$\r$\n• Supports direct exit mode, L3 chained two-hop relay (zero client changes) & side-by-side ports$\r$\n• Preserves existing peers, keys, upstream config, and TLS certificates on upgrade$\r$\n$\r$\nEnsure your cloud security group allows TCP 443 and UDP 22000-22999."
 
 LangString MSG_CFG_TITLE ${LANG_SIMPCHINESE} "服务端初始网络参数"
 LangString MSG_CFG_TITLE ${LANG_ENGLISH}     "Initial Server Network Settings"
