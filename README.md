@@ -90,28 +90,36 @@ flowchart LR
 
 ---
 
-## 5 分钟快速上手（使用 Release 成品包）
+## 5 分钟快速上手（使用 Release 安装包）
 
-前往 [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) 下载 `wgx-windows-bundle-amd64.zip`（或各单文件）与 `wgx-android-debug.apk`，并对照 `SHA256SUMS.txt` 校验文件指纹。
+前往 [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) 下载对应安装包，并对照 `SHA256SUMS.txt` 校验文件指纹：
+- **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.1.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
+- **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.1.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
+- **Android 客户端**：`wgx-android-debug.apk`
+- 便携压缩包与单文件（高级/旁路迁移用）：`wgx-windows-bundle-amd64.zip`
 
 > 如果服务器和电脑上**正在运行旧版 `WS4W + Caddy + WireGuard` 现网且希望零断联平滑替换**，请改用旁路测试流程：[docs/MIGRATION.md](docs/MIGRATION.md)。
 
-### 1. 部署服务端（全新安装直接监听 `:443`）
+### 1. 部署服务端（推荐双击安装包，全新安装直接监听 `:443`）
 
-确保云服务器安全组已放行 **TCP `443`** 与 **UDP `22000–22999`**，解压 Windows 套件后以**管理员身份**运行 PowerShell：
+确保云服务器安全组已放行 **TCP `443`** 与 **UDP `22000–22999`**：
+
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Server-Setup-v1.1.0-amd64.exe`**，在向导页填写公网 IP/域名与端口（默认 `443`；旁路共存可填 `8443`）即可自动完成服务注册、防火墙/NetNat 配置与启动；完成后自动弹出 `Admin Token` 并打开管理台。（静默部署支持：`/S /ENDPOINT=203.0.113.10 /PORT=443`）
+- **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**运行 PowerShell：
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\deploy\server-phase1-sidebyside.ps1 -PublicEndpoint "203.0.113.10" -RendezvousPort 443
 ```
 
-1. 终端会输出本机管理台地址 `http://127.0.0.1:19090` 与 **`Admin Token`**（随时可通过 `wgx-server.exe status` 找回）。
+1. 安装完成后打开本机管理台 `http://127.0.0.1:19090` 并输入 **`Admin Token`**（可随时从开始菜单「查看服务端状态与 Admin Token」或运行 `wgx-server.exe status` 找回）。
 2. 在服务器浏览器登录管理台 → 切到 **「2. 设备管理」** → 新建设备（建议保持勾选 PSK）→ 点击 **「配对二维码」** 或复制 `wgx://v1/...` 配对码。
 3. **（可选）启用域名真证书**：若已有域名解析到服务器 IP，在 **「3. 证书中心」** 选 `ACME`，填入域名后**将 HTTP-01 端口留空**即可直接走 `443`（TLS-ALPN-01）自动签发 Let's Encrypt 证书，无需占用 80 端口。
 
 ### 2. 安装 Windows 客户端（待机服务 + 开机自动四色托盘）
 
-在本机电脑解压 Windows 套件，以**管理员身份**打开 PowerShell 运行：
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Client-Setup-v1.1.0-amd64.exe`**，按向导完成即可（全用户开机自启托盘、免 PowerShell、支持「应用和功能」一键卸载；静默部署支持 `/S`、`/NOAUTOSTART`）。
+- **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**打开 PowerShell 运行：
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
@@ -189,6 +197,7 @@ cd wgx/android
 │   ├── USER_GUIDE.md                 # 详细配置手册、Web UI 功能拆解、卸载与排错 FAQ
 │   ├── ARCHITECTURE.md               # 全栈架构、wgx:// 协议、4 层防风暴与安全设计
 │   └── MIGRATION.md                  # 零断联旁路部署、6 项验收与 443 切换指南
+├── installer/                        # NSIS Windows 客户端与服务端图形安装包构建脚本
 └── wgx/
     ├── go.mod
     ├── cmd/                          # wgx-server / wgx-client / wgx-tray 入口与 COFF .syso 图标

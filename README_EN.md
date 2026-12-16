@@ -90,26 +90,34 @@ flowchart LR
 
 ---
 
-## 5-Minute Quickstart (Release Binaries)
+## 5-Minute Quickstart (Release Installers)
 
-Download `wgx-windows-bundle-amd64.zip` and `wgx-android-debug.apk` from [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) and verify against `SHA256SUMS.txt`.
+Download the installers from [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) and verify against `SHA256SUMS.txt`:
+- **Windows Client (Recommended)**: `WGX-Client-Setup-v1.1.0-amd64.exe` (native GUI setup, no PowerShell required, standard Apps & Features uninstaller)
+- **Windows Server (Recommended)**: `WGX-Server-Setup-v1.1.0-amd64.exe` (native GUI setup with Endpoint/Port wizard and standard uninstaller)
+- **Android Client**: `wgx-android-debug.apk`
+- Portable archive / scripts: `wgx-windows-bundle-amd64.zip`
 
 > Upgrading an active legacy WireGuard deployment without dropping your connection? Follow [docs/MIGRATION.md](docs/MIGRATION.md).
 
-### 1. Server Setup (`wgx-server.exe`)
+### 1. Server Setup (`WGX-Server-Setup` / `wgx-server.exe`)
 
-Allow **TCP `443`** and **UDP `22000–22999`** in your firewall/security group, then run in **Administrator PowerShell**:
+Allow **TCP `443`** and **UDP `22000–22999`** in your firewall/security group:
+
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Server-Setup-v1.1.0-amd64.exe`**, enter your Public Endpoint and Rendezvous Port (`443` default, or `8443` for side-by-side), and complete the wizard. Silent deploy: `/S /ENDPOINT=203.0.113.10 /PORT=443`.
+- **Option B (Portable PowerShell Script)**: Extract `wgx-windows-bundle-amd64.zip` and run in **Administrator PowerShell**:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\deploy\server-phase1-sidebyside.ps1 -PublicEndpoint "203.0.113.10" -RendezvousPort 443
 ```
 
-Open `http://127.0.0.1:19090` on the server, sign in with the printed `Admin Token` (or run `wgx-server.exe status`), add devices under **设备管理**, and copy `wgx://v1/...` or show the QR code. To enable automatic Let's Encrypt certificates without port 80, select **ACME** in **证书中心**, enter your domain, and leave HTTP-01 empty (uses TLS-ALPN-01 on `:443`).
+Open `http://127.0.0.1:19090` on the server, sign in with the printed `Admin Token` (or via Start Menu / `wgx-server.exe status`), add devices under **设备管理**, and copy `wgx://v1/...` or show the QR code. To enable automatic Let's Encrypt certificates without port 80, select **ACME** in **证书中心**, enter your domain, and leave HTTP-01 empty (uses TLS-ALPN-01 on `:443`).
 
-### 2. Windows Client & Pure-GUI Tray (`wgx-client.exe` + `wgx-tray.exe`)
+### 2. Windows Client & Pure-GUI Tray (`WGX-Client-Setup` / `wgx-client.exe`)
 
-Run in **Administrator PowerShell**:
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Client-Setup-v1.1.0-amd64.exe`** (no PowerShell needed; supports silent install `/S` and `/NOAUTOSTART`).
+- **Option B (Portable PowerShell Script)**: Run in **Administrator PowerShell**:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
