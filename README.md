@@ -96,8 +96,8 @@ flowchart LR
 ## 5 分钟快速上手（使用 Release 安装包）
 
 前往 [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) 下载对应安装包，并对照 `SHA256SUMS.txt` 校验文件指纹：
-- **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.2.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
-- **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.2.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
+- **Windows 客户端（推荐）**：`WGX-Client-Setup-v1.3.0-amd64.exe`（双击图形安装，无需 PowerShell 命令，支持控制面板标准卸载）
+- **Windows 服务端（推荐）**：`WGX-Server-Setup-v1.3.0-amd64.exe`（双击图形安装，向导页直接填写公网 IP/域名与端口）
 - **Android 客户端**：`wgx-android-debug.apk`
 - 便携压缩包与独立可执行文件（高级/旁路迁移用）：`wgx-windows-bundle-amd64.zip`
 
@@ -107,7 +107,7 @@ flowchart LR
 
 确保云服务器安全组已放行 **TCP `443`** 与 **UDP `22000–22999`**：
 
-- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Server-Setup-v1.2.0-amd64.exe`**，在向导页填写公网 IP/域名与端口（默认 `443`；旁路共存可填 `8443`）即可自动完成服务注册、防火墙/NetNat 配置与启动；完成后自动弹出 `Admin Token` 并打开管理台。（静默部署支持：`/S /ENDPOINT=203.0.113.10 /PORT=443`）
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Server-Setup-v1.3.0-amd64.exe`**，在向导页填写公网 IP/域名与端口（默认 `443`；旁路共存可填 `8443`）即可自动完成服务注册、防火墙/NetNat 配置与启动；完成后自动弹出 `Admin Token` 并打开管理台。（静默部署支持：`/S /ENDPOINT=203.0.113.10 /PORT=443`）
 - **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**运行 PowerShell：
 
 ```powershell
@@ -121,7 +121,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 2. 安装 Windows 客户端（待机服务 + 开机自动四色托盘）
 
-- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Client-Setup-v1.2.0-amd64.exe`**，按向导完成即可（全用户开机自启托盘、免 PowerShell、支持「应用和功能」一键卸载；静默部署支持 `/S`、`/NOAUTOSTART`）。
+- **方式 A（推荐，图形安装包）**：双击运行 **`WGX-Client-Setup-v1.3.0-amd64.exe`**，按向导完成即可（全用户开机自启托盘、免 PowerShell、支持「应用和功能」一键卸载；静默部署支持 `/S`、`/NOAUTOSTART`）。
 - **方式 B（便携包 PowerShell 脚本）**：解压 `wgx-windows-bundle-amd64.zip` 后以**管理员身份**打开 PowerShell 运行：
 
 ```powershell
@@ -146,7 +146,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 4. （可选）30 秒搭建二跳 / 多跳级联链路
 
-同一份 `WGX-Server-Setup-v1.2.0-amd64.exe` 天然支持 **单跳 / 二跳 / 三跳及任意 N 跳链式串联**（`客户端 ↔ 一跳 ↔ 二跳 [↔ 三跳...] ↔ 公网`），**无需修改或重装任何 Windows / Android 客户端**：
+同一份 `WGX-Server-Setup-v1.3.0-amd64.exe` 天然支持 **单跳 / 二跳 / 三跳及任意 N 跳链式串联**（`客户端 ↔ 一跳 ↔ 二跳 [↔ 三跳...] ↔ 公网`），**无需修改或重装任何 Windows / Android 客户端**：
 
 1. **最后一台落地机（Exit）**：保持默认单跳直连模式，在管理台「2. 设备管理」新建一台设备（如 `hop1-relay`），复制其 `wgx://v1/...` 配对码。
 2. **前序中转机（Hop 1 / Hop 2...）**：安装同款 `wgx-server`，打开 `http://127.0.0.1:19090` → 进入 **「5. 二跳级联」** → 粘贴下一跳的 `wgx://v1/...` 配对码并点击 **「导入二跳配对码并热生效」**（也可命令行执行 `wgx-server.exe upstream-import -uri "wgx://v1/..." -enable`）。
