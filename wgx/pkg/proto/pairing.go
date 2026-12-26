@@ -32,21 +32,45 @@ func (m RouteMode) Valid() bool {
 	}
 }
 
+// TransportMode selects how a WGX client carries WireGuard packets to the server.
+type TransportMode string
+
+const (
+	TransportModeAuto    TransportMode = "auto"
+	TransportModeObfsUDP TransportMode = "obfs_udp"
+	TransportModeTLS443  TransportMode = "tls443"
+	TransportModeRawUDP  TransportMode = "raw_udp"
+)
+
+// Valid reports whether m is one of the supported transport modes.
+func (m TransportMode) Valid() bool {
+	switch m {
+	case TransportModeAuto, TransportModeObfsUDP, TransportModeTLS443, TransportModeRawUDP:
+		return true
+	default:
+		return false
+	}
+}
+
 // PairingPayload carries all credentials and rendezvous parameters for one client device.
 type PairingPayload struct {
-	V                int       `json:"v"`
-	Name             string    `json:"n"`
-	Endpoint         string    `json:"ep"`
-	Port             uint16    `json:"p"`
-	ServerPublicKey  string    `json:"spub"`
-	ClientPrivateKey string    `json:"cpriv"`
-	PresharedKey     string    `json:"psk,omitempty"`
-	ClientIP         string    `json:"ip"`
-	DNS              []string  `json:"dns,omitempty"`
-	RendezvousURL    string    `json:"rv"`
-	SNI              string    `json:"sni,omitempty"`
-	Pins             []string  `json:"pins,omitempty"`
-	RouteMode        RouteMode `json:"rt,omitempty"`
+	V                int           `json:"v"`
+	Name             string        `json:"n"`
+	Endpoint         string        `json:"ep"`
+	Port             uint16        `json:"p"`
+	ServerPublicKey  string        `json:"spub"`
+	ClientPrivateKey string        `json:"cpriv"`
+	PresharedKey     string        `json:"psk,omitempty"`
+	ClientIP         string        `json:"ip"`
+	DNS              []string      `json:"dns,omitempty"`
+	RendezvousURL    string        `json:"rv"`
+	SNI              string        `json:"sni,omitempty"`
+	Pins             []string      `json:"pins,omitempty"`
+	RouteMode        RouteMode     `json:"rt,omitempty"`
+	ObfsKey          string        `json:"ok,omitempty"`
+	ObfsJunk         int           `json:"oj,omitempty"`
+	ObfsPad          int           `json:"op,omitempty"`
+	TransportMode    TransportMode `json:"tr,omitempty"`
 }
 
 // Validate checks all required fields, normalizes defaults, and rejects malformed values.
@@ -138,6 +162,24 @@ func (p *PairingPayload) Validate() error {
 		p.RouteMode = RouteModeExcludeLAN
 	} else if !p.RouteMode.Valid() {
 		return fmt.Errorf("invalid route mode %q", p.RouteMode)
+	}
+
+	p.ObfsKey = strings.TrimSpace(p.ObfsKey)
+	if p.ObfsKey != "" {
+		okBytes, err := base64.StdEncoding.DecodeString(p.ObfsKey)
+		if err != nil || len(okBytes) != 32 {
+			return errors.New("obfs key must be 32 bytes base64")
+		}
+		p.ObfsKey = base64.StdEncoding.EncodeToString(okBytes)
+	}
+	if p.ObfsJunk < 0 || p.ObfsJunk > 16 {
+		return fmt.Errorf("invalid obfs junk count %d (want 0..16)", p.ObfsJunk)
+	}
+	if p.ObfsPad < 0 || p.ObfsPad > 256 {
+		return fmt.Errorf("invalid obfs pad size %d (want 0..256)", p.ObfsPad)
+	}
+	if p.TransportMode != "" && !p.TransportMode.Valid() {
+		return fmt.Errorf("invalid transport mode %q", p.TransportMode)
 	}
 
 	return nil

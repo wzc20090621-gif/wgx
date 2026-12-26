@@ -45,6 +45,20 @@ enum class AppSplitMode(val wireValue: String) {
     }
 }
 
+enum class TransportMode(val wireValue: String, val label: String) {
+    AUTO("auto", "自动 (抗DPI)"),
+    OBFS_UDP("obfs_udp", "混淆 UDP"),
+    TLS443("tls443", "TLS 443 兜底"),
+    RAW_UDP("raw_udp", "原始 UDP");
+
+    companion object {
+        fun fromWire(raw: String?): TransportMode {
+            val s = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wireValue == s } ?: AUTO
+        }
+    }
+}
+
 data class PairingPayload(
     val version: Int = 1,
     val name: String,
@@ -59,6 +73,10 @@ data class PairingPayload(
     val sni: String = "",
     val pins: List<String> = emptyList(),
     val routeMode: RouteMode = RouteMode.EXCLUDE_LAN,
+    val obfsKey: String = "",
+    val obfsJunk: Int = 0,
+    val obfsPad: Int = 0,
+    val transportMode: TransportMode = TransportMode.AUTO,
 ) {
     fun validated(): PairingPayload {
         require(version == 1) { "不支持的配对版本 v=$version" }
@@ -106,6 +124,16 @@ data class PairingPayload(
             "sha256/" + Base64Codec.encodeStd(digest)
         }
 
+        val normalizedObfsKey = if (obfsKey.trim().isNotEmpty()) {
+            val okBytes = Base64Codec.decodeStd(obfsKey.trim())
+            require(okBytes.size == 32) { "混淆密钥长度必须为 32 字节" }
+            Base64Codec.encodeStd(okBytes)
+        } else {
+            ""
+        }
+        require(obfsJunk in 0..16) { "垃圾包数量必须处于 0..16 之间" }
+        require(obfsPad in 0..256) { "填充字节数必须处于 0..256 之间" }
+
         return copy(
             name = cleanName,
             endpoint = cleanEp,
@@ -117,6 +145,7 @@ data class PairingPayload(
             rendezvousUrl = cleanRv,
             sni = sni.trim(),
             pins = cleanPins,
+            obfsKey = normalizedObfsKey,
         )
     }
 
@@ -135,6 +164,10 @@ data class PairingPayload(
         if (sni.isNotEmpty()) obj.put("sni", sni)
         if (pins.isNotEmpty()) obj.put("pins", JSONArray(pins))
         obj.put("rt", routeMode.wireValue)
+        if (obfsKey.isNotEmpty()) obj.put("ok", obfsKey)
+        if (obfsJunk > 0) obj.put("oj", obfsJunk)
+        if (obfsPad > 0) obj.put("op", obfsPad)
+        if (transportMode != TransportMode.AUTO) obj.put("tr", transportMode.wireValue)
         return obj
     }
 
@@ -154,6 +187,8 @@ data class PairingPayload(
             }
             val rawRt = obj.optString("rt", "").trim()
             val rt = if (rawRt.isEmpty()) RouteMode.EXCLUDE_LAN else RouteMode.fromWire(rawRt)
+            val rawTr = obj.optString("tr", "").trim()
+            val tr = if (rawTr.isEmpty()) TransportMode.AUTO else TransportMode.fromWire(rawTr)
 
             return PairingPayload(
                 version = obj.optInt("v", 0),
@@ -169,6 +204,10 @@ data class PairingPayload(
                 sni = obj.optString("sni", ""),
                 pins = pinList,
                 routeMode = rt,
+                obfsKey = obj.optString("ok", ""),
+                obfsJunk = obj.optInt("oj", 0),
+                obfsPad = obj.optInt("op", 0),
+                transportMode = tr,
             ).validated()
         }
     }

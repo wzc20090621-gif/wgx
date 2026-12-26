@@ -15,7 +15,7 @@
 | 能力维度 | 官方 WireGuard | 传统 WS4W + Caddy 补丁方案 | **WGX 全栈方案** |
 |---|---|---|---|
 | **服务端部署** | 需手动维护 `.conf` | WS4W GUI + Caddy + 多条计划任务 | **一键安装包 / 自包含 `wgx-server.exe`**（内置 TLS + WireGuardNT + NetNat + Web UI） |
-| **UDP 端口抗封锁** | 固定单端口，丢包即失联 | 无健康门控，单端波动引发全局轮换风暴 | **4 层防风暴端口轮换**（60s 活跃 Peer 门控 + 双级冷却 + 24h 黑名单） |
+| **UDP 端口抗封锁** | 固定单端口，丢包即失联 | 无健康门控，单端波动引发全局轮换风暴 | **4 层防风暴端口轮换（210s 活跃门控 + 流量校验）** + **双模 UDP 混淆（兼容老客户端）** + **`:443` TLS/WSS 自动兜底** |
 | **TLS 与域名伪装** | 无 | 强依赖外部 Caddy，无域名难配置 | **三模式锁无关热切换**：`self_signed`（免装证书 SPKI Pinning）/ `imported` / `acme`（支持 443 TLS-ALPN-01） |
 | **设备配对导入** | 分发多行 `.conf` 易出错 | `.conf` + `.rendezvous.json` 双文件 | **单一 `wgx://v1/...` 配对串 & 二维码**（1 秒导入密钥/指纹/策略） |
 | **防断开 / 防炸网** | 无预检，连不上即全网断网 | 静态 `/32` 路由，切 Wi-Fi/热点即失效 | **Safe Connect 5s 握手预检** + **动态 `/32` 物理网关追踪** |
@@ -30,17 +30,19 @@
   - 内嵌微软签名 `wireguard.dll`（WireGuardNT 内核态数据面）与本地 Web 管理台（`http://127.0.0.1:19090`）。
   - 原生 HTTPS `:443` 会合点：未鉴权 `GET /` 返回纯静态伪装状态页（`data-node=""`），`POST /` 使用 X25519 + 可选 PSK + HMAC-SHA256 验证客户端并下发当前 UDP 端口与纪元（`epoch`）。
   - 单一原子持久化 `state.json` + 进程内热修改 `ListenPort` + 自动维护 Windows `NetNat` 与防火墙规则。
-  - **单跳 / 二跳 / 多跳级联模式（v1.2.0 新增）**：同一份 `wgx-server.exe` 既可作单跳落地机，也可在「5. 二跳级联」粘贴下一跳的 `wgx://v1/...` 配对码一键热切换为中转机，支持 **二跳及任意 N 跳链式串联**（`A → B → C ...`）。进程内双 WireGuard + 状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD），**客户端零改动、每跳独立 443 防封换端口、MTU 不随跳数缩水、不改 Windows 路由表不断 RDP**。
+  - **抗 DPI 双模 UDP 混淆 + `:443` TLS 兜底（v1.3.0 新增）**：内置 `WGX-OBFS-v1`（AES-256-CTR + 随机长度填充 + 4B HMAC + 握手前垃圾包），同一公网 UDP 端口自动识别并**同时服务新混淆客户端与无混淆老客户端（v1.0–v1.2 零改动兼容）**；同时在 `:443` HTTPS 端口复用零特征 WebSocket/TLS 隧道兜底（未鉴权访客仍看到静态伪装页）。
+  - **单跳 / 二跳 / 多跳级联模式（v1.2.0）**：同一份 `wgx-server.exe` 既可作单跳落地机，也可在「5. 二跳级联」粘贴下一跳的 `wgx://v1/...` 配对码一键热切换为中转机，支持 **二跳及任意 N 跳链式串联**（`A → B → C ...`）。进程内双 WireGuard + 状态化 L3 NAT（支持 TCP/UDP/ICMP、自动 MSS 钳制与 PMTUD），**客户端零改动、每跳独立 443 防封换端口、MTU 不随跳数缩水、不改 Windows 路由表不断 RDP**。
 
 - **Windows 客户端与纯 GUI 托盘（`wgx-client.exe` + `wgx-tray.exe`）**
   - `WgxClient` Windows 服务开机以**待机（未连接）**状态驻留，零后台流量且绝不修改路由；通过系统托盘或浏览器即可免 UAC 一键开关。
+  - **抗 DPI 传输与自动兜底（v1.3.0）**：支持 `auto`（优先 UDP 混淆，遇 DPI 握手后断流自动无缝切至 `:443` TLS 隧道）/ `obfs_udp` / `tls443` / `raw_udp` 四种模式；会合点直连预解析物理 IPv4（避免隧道死锁时域名 DNS 超时），健康窗口升级为 180s + `RxBytes` 流量监测。
   - **Safe Connect 握手预检**：先仅下发 VPN 内网子网路由并脉冲握手，5 秒内确认联通后再切换全流量/分流路由与 DNS，连不上时自动保护物理网络不中断。
   - **纯 GUI 四色托盘图标**：绿（已连接带状态点）/ 灰（待机）/ 琥珀黄（连接中）/ 红（后台服务未运行），支持 `TaskbarCreated` 自动恢复与单实例防重。
 
 - **Android 客户端（`wgx/android`，包名 `dev.wgx.android`）**
   - 极简 Kotlin + Jetpack Compose Material 3 单页应用，支持摄像头扫码与剪贴板一键导入 `wgx://v1/...`。
   - 原生 SPKI 指纹校验（Android 7+ 免安装系统用户根证书），同时兼容公信 CA / Let's Encrypt 证书。
-  - 复用四架构预编译 `libwg-go.so`（`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`），端口切换通过 `wgSetConfig` 毫秒级热更新不断流，支持全代理 / 排除局域网 / 自定义 CIDR / 分应用黑白名单。
+  - 复用四架构预编译 `libwg-go.so`（`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`），端口切换通过 `wgSetConfig` 毫秒级热更新不断流，内置 `WGX-OBFS-v1` UDP 混淆、`:443` TLS/WebSocket 兜底隧道与 `auto` 自动切换，支持全代理 / 排除局域网 / 自定义 CIDR / 分应用黑白名单。
 
 ---
 

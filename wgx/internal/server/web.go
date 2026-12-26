@@ -46,6 +46,9 @@ type WebHooks struct {
 	OnUpstreamReconfigure     func() error
 	OnUpstreamSettingsUpdated func(mtu uint32, allowP2P bool) error
 	OnUpstreamSync            func(ctx context.Context) (UpstreamLookupResult, error)
+	OnObfsPolicyChanged       func() error
+	GetTransportStatus        func() TransportStatusSnapshot
+	LookupTLSBridgeSession    func(localPort uint16) (remoteAddr string, ok bool)
 }
 
 // WebServer serves the embedded management SPA and authenticated JSON REST API.
@@ -335,6 +338,19 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		upstreamSnap = BuildStaticUpstreamStatus(st.Upstream, noTunnel)
 	}
 
+	var transportSnap TransportStatusSnapshot
+	if w.hooks.GetTransportStatus != nil {
+		transportSnap = w.hooks.GetTransportStatus()
+	} else {
+		transportSnap = TransportStatusSnapshot{
+			ObfsEnabled:      st.ObfsEnabled,
+			AllowLegacyRaw:   st.AllowLegacyRaw,
+			TLSBridgeEnabled: st.TLSBridgeEnabled,
+			ObfsJunk:         st.ObfsJunk,
+			ObfsPad:          st.ObfsPad,
+		}
+	}
+
 	writeJSON(rw, http.StatusOK, map[string]any{
 		"interfaceName":        st.InterfaceName,
 		"subnet":               st.Subnet,
@@ -353,6 +369,7 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		"httpChallengeAddr":    st.HTTPChallengeAddr,
 		"webListenAddr":        st.WebListenAddr,
 		"defaultRouteMode":     st.DefaultRouteMode,
+		"defaultTransportMode": st.DefaultTransportMode,
 		"dns":                  st.DNS,
 		"peerTotal":            len(st.Peers),
 		"peerEnabled":          enabledCount,
@@ -366,6 +383,7 @@ func (w *WebServer) handleStatus(rw http.ResponseWriter, _ *http.Request) {
 		"netNat":               w.netNat.Status(st.NetNatName, st.Subnet),
 		"serverMode":           serverMode,
 		"upstream":             upstreamSnap,
+		"transport":            transportSnap,
 		"noTunnel":             noTunnel,
 		"tunnelError":          tunnelErr,
 	})
@@ -386,12 +404,27 @@ type peerView struct {
 	RxBytes       uint64     `json:"rxBytes"`
 	TxBytes       uint64     `json:"txBytes"`
 	Endpoint      string     `json:"endpoint,omitempty"`
+	Transport     string     `json:"transport,omitempty"`
 }
 
 func (w *WebServer) buildPeerViews(st ServerState) []peerView {
 	liveByKey := make(map[string]wgnt.PeerStatus)
+	var curBackend TunnelBackend
+	if sw, ok := w.tunnel.(*SwitchableTunnelBackend); ok && sw != nil {
+		curBackend = sw.Current()
+	} else {
+		curBackend = w.tunnel
+	}
 	if w.tunnel != nil {
-		if dev, err := w.tunnel.Status(); err == nil {
+		// Read raw inner status when wrapped by RelayTunnelBackend so loopback local ports identify obfs vs raw vs tls443 accurately.
+		var dev wgnt.DeviceStatus
+		var err error
+		if rb, ok := curBackend.(*RelayTunnelBackend); ok && rb != nil {
+			dev, err = rb.Inner().Status()
+		} else {
+			dev, err = w.tunnel.Status()
+		}
+		if err == nil {
 			for _, ps := range dev.Peers {
 				liveByKey[ps.PublicKey.Base64()] = ps
 			}
@@ -416,7 +449,9 @@ func (w *WebServer) buildPeerViews(st ServerState) []peerView {
 			v.RxBytes = ps.RxBytes
 			v.TxBytes = ps.TxBytes
 			if ps.HasEndpoint && ps.Endpoint.IsValid() {
-				v.Endpoint = ps.Endpoint.String()
+				epStr, tr := resolvePeerTransport(curBackend, w.hooks.LookupTLSBridgeSession, ps.Endpoint)
+				v.Endpoint = epStr
+				v.Transport = tr
 			}
 			if ps.HasHandshake {
 				t := ps.LastHandshake
@@ -871,29 +906,43 @@ func (w *WebServer) handleGetSettings(rw http.ResponseWriter, _ *http.Request) {
 		"activeGateSec":        st.ActiveGateSec,
 		"dns":                  st.DNS,
 		"defaultRouteMode":     st.DefaultRouteMode,
+		"defaultTransportMode": st.DefaultTransportMode,
+		"obfsEnabled":          st.ObfsEnabled,
+		"obfsKey":              st.ObfsKey,
+		"obfsJunk":             st.ObfsJunk,
+		"obfsPad":              st.ObfsPad,
+		"allowLegacyRaw":       st.AllowLegacyRaw,
+		"tlsBridgeEnabled":     st.TLSBridgeEnabled,
 		"pageTemplate":         st.PageTemplate,
 	})
 }
 
 func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) {
 	var req struct {
-		PublicEndpoint       string          `json:"publicEndpoint"`
-		RendezvousListenAddr string          `json:"rendezvousListenAddr"`
-		RendezvousPublicURL  string          `json:"rendezvousPublicUrl"`
-		RendezvousSNI        string          `json:"rendezvousSni"`
-		HTTPChallengeAddr    string          `json:"httpChallengeAddr"`
-		PortPoolStart        uint16          `json:"portPoolStart"`
-		PortPoolEnd          uint16          `json:"portPoolEnd"`
-		BlockedPorts         []uint16        `json:"blockedPorts"`
-		BadPortTTLSec        int64           `json:"badPortTtlSec"`
-		RotationCooldownSec  int64           `json:"rotationCooldownSec"`
-		PerPeerCooldownSec   int64           `json:"perPeerCooldownSec"`
-		ActiveGateEnabled    bool            `json:"activeGateEnabled"`
-		ActiveGateSec        int64           `json:"activeGateSec"`
-		DNS                  []string        `json:"dns"`
-		DefaultRouteMode     proto.RouteMode `json:"defaultRouteMode"`
-		PageTemplate         string          `json:"pageTemplate"`
-		NewAdminToken        string          `json:"newAdminToken"`
+		PublicEndpoint       string              `json:"publicEndpoint"`
+		RendezvousListenAddr string              `json:"rendezvousListenAddr"`
+		RendezvousPublicURL  string              `json:"rendezvousPublicUrl"`
+		RendezvousSNI        string              `json:"rendezvousSni"`
+		HTTPChallengeAddr    string              `json:"httpChallengeAddr"`
+		PortPoolStart        uint16              `json:"portPoolStart"`
+		PortPoolEnd          uint16              `json:"portPoolEnd"`
+		BlockedPorts         []uint16            `json:"blockedPorts"`
+		BadPortTTLSec        int64               `json:"badPortTtlSec"`
+		RotationCooldownSec  int64               `json:"rotationCooldownSec"`
+		PerPeerCooldownSec   int64               `json:"perPeerCooldownSec"`
+		ActiveGateEnabled    bool                `json:"activeGateEnabled"`
+		ActiveGateSec        int64               `json:"activeGateSec"`
+		DNS                  []string            `json:"dns"`
+		DefaultRouteMode     proto.RouteMode     `json:"defaultRouteMode"`
+		DefaultTransportMode proto.TransportMode `json:"defaultTransportMode"`
+		ObfsEnabled          *bool               `json:"obfsEnabled"`
+		ObfsJunk             *int                `json:"obfsJunk"`
+		ObfsPad              *int                `json:"obfsPad"`
+		AllowLegacyRaw       *bool               `json:"allowLegacyRaw"`
+		TLSBridgeEnabled     *bool               `json:"tlsBridgeEnabled"`
+		RegenerateObfsKey    bool                `json:"regenerateObfsKey"`
+		PageTemplate         string              `json:"pageTemplate"`
+		NewAdminToken        string              `json:"newAdminToken"`
 	}
 	if err := decodeJSONBody(rw, r, &req); err != nil {
 		writeError(rw, http.StatusBadRequest, err.Error())
@@ -946,6 +995,18 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		writeError(rw, http.StatusBadRequest, fmt.Sprintf("invalid defaultRouteMode %q", req.DefaultRouteMode))
 		return
 	}
+	if req.DefaultTransportMode != "" && !req.DefaultTransportMode.Valid() {
+		writeError(rw, http.StatusBadRequest, fmt.Sprintf("invalid defaultTransportMode %q", req.DefaultTransportMode))
+		return
+	}
+	if req.ObfsJunk != nil && (*req.ObfsJunk < 0 || *req.ObfsJunk > 16) {
+		writeError(rw, http.StatusBadRequest, "obfsJunk must be between 0 and 16")
+		return
+	}
+	if req.ObfsPad != nil && (*req.ObfsPad < 0 || *req.ObfsPad > 256) {
+		writeError(rw, http.StatusBadRequest, "obfsPad must be between 0 and 256")
+		return
+	}
 	cleanDNS := make([]string, 0, len(req.DNS))
 	for _, raw := range req.DNS {
 		s := strings.TrimSpace(raw)
@@ -974,6 +1035,15 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 	}
 
 	prev := w.store.Snapshot()
+	var freshObfsKey string
+	if req.RegenerateObfsKey {
+		k, kErr := randomBase64(32)
+		if kErr != nil {
+			writeError(rw, http.StatusInternalServerError, kErr.Error())
+			return
+		}
+		freshObfsKey = k
+	}
 	updated, err := w.store.Update(func(cur *ServerState) error {
 		cur.PublicEndpoint = req.PublicEndpoint
 		cur.RendezvousListenAddr = req.RendezvousListenAddr
@@ -990,6 +1060,27 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 		cur.ActiveGateSec = req.ActiveGateSec
 		cur.DNS = cleanDNS
 		cur.DefaultRouteMode = req.DefaultRouteMode
+		if req.DefaultTransportMode != "" {
+			cur.DefaultTransportMode = req.DefaultTransportMode
+		}
+		if req.ObfsEnabled != nil {
+			cur.ObfsEnabled = *req.ObfsEnabled
+		}
+		if req.ObfsJunk != nil {
+			cur.ObfsJunk = *req.ObfsJunk
+		}
+		if req.ObfsPad != nil {
+			cur.ObfsPad = *req.ObfsPad
+		}
+		if req.AllowLegacyRaw != nil {
+			cur.AllowLegacyRaw = *req.AllowLegacyRaw
+		}
+		if req.TLSBridgeEnabled != nil {
+			cur.TLSBridgeEnabled = *req.TLSBridgeEnabled
+		}
+		if freshObfsKey != "" {
+			cur.ObfsKey = freshObfsKey
+		}
 		cur.PageTemplate = req.PageTemplate
 		if req.NewAdminToken != "" {
 			cur.AdminToken = req.NewAdminToken
@@ -999,6 +1090,18 @@ func (w *WebServer) handleSaveSettings(rw http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeError(rw, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	obfsChanged := updated.ObfsEnabled != prev.ObfsEnabled ||
+		updated.ObfsKey != prev.ObfsKey ||
+		updated.ObfsJunk != prev.ObfsJunk ||
+		updated.ObfsPad != prev.ObfsPad ||
+		updated.AllowLegacyRaw != prev.AllowLegacyRaw
+	if obfsChanged && w.hooks.OnObfsPolicyChanged != nil {
+		if obErr := w.hooks.OnObfsPolicyChanged(); obErr != nil {
+			writeError(rw, http.StatusBadRequest, fmt.Sprintf("apply obfuscation policy failed: %v", obErr))
+			return
+		}
 	}
 
 	needRebind := updated.RendezvousListenAddr != prev.RendezvousListenAddr || updated.HTTPChallengeAddr != prev.HTTPChallengeAddr

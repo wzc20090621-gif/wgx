@@ -17,11 +17,18 @@ import (
 )
 
 const (
-	timestampToleranceSec int64 = 60
-	nonceTTLSec           int64 = 300
-	maxNonceEntries             = 10000
-	maxRendezvousBody           = 4096
+	timestampToleranceSec int64  = 60
+	nonceTTLSec           int64  = 300
+	maxNonceEntries              = 10000
+	maxRendezvousBody            = 4096
+	minActiveGateRxBytes  uint64 = 1024
 )
+
+type peerTrafficSnapshot struct {
+	lastRx        uint64
+	lastGrowthAt  time.Time
+	lastHandshake time.Time
+}
 
 // RendezvousService handles HTTPS decoy responses, authenticated peer port lookups,
 // and 4-layer anti-storm UDP port rotation.
@@ -32,11 +39,13 @@ type RendezvousService struct {
 	portChecker PortChecker
 	now         func() time.Time
 	randIntn    func(int) int
+	wsHandler   func(w http.ResponseWriter, r *http.Request, peer PeerRecord)
 
 	rotMu        sync.Mutex
 	replayMu     sync.Mutex
 	nonces       map[string]int64
 	peerReportAt map[string]int64
+	peerTraffic  map[string]peerTrafficSnapshot
 }
 
 // NewRendezvousService constructs a RendezvousService with production defaults.
@@ -50,7 +59,14 @@ func NewRendezvousService(store *StateStore, tunnel TunnelBackend, logs *LogBuff
 		randIntn:     cryptoRandIntn,
 		nonces:       make(map[string]int64),
 		peerReportAt: make(map[string]int64),
+		peerTraffic:  make(map[string]peerTrafficSnapshot),
 	}
+}
+
+// SetWebSocketHandler registers an authenticated handler invoked when a client sends
+// a valid RFC 6455 WebSocket upgrade request with WGX HMAC-SHA256 headers on "/".
+func (s *RendezvousService) SetWebSocketHandler(fn func(w http.ResponseWriter, r *http.Request, peer PeerRecord)) {
+	s.wsHandler = fn
 }
 
 // ServeHTTP serves GET/HEAD decoy pages and authenticated POST port lookup/rotation requests on "/".
@@ -60,10 +76,20 @@ func (s *RendezvousService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	st := s.store.Snapshot()
+
+	// Authenticated RFC 6455 WebSocket upgrade on "/" for :443 TLS tunnel fallback.
+	// Unauthenticated requests fall through silently to the normal HTTP 200 decoy page (zero oracle).
+	if r.Method == http.MethodGet && s.wsHandler != nil && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		if peer, ok := s.authenticateHeaders(st, r); ok {
+			s.wsHandler(w, r, peer)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 
-	st := s.store.Snapshot()
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
@@ -104,11 +130,26 @@ func (s *RendezvousService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *RendezvousService) authenticatePost(st ServerState, r *http.Request) (PeerRecord, bool) {
-	pubB64 := strings.TrimSpace(r.PostForm.Get("pubkey"))
-	tsStr := strings.TrimSpace(r.PostForm.Get("ts"))
-	nonce := strings.TrimSpace(r.PostForm.Get("nonce"))
-	token := strings.TrimSpace(r.PostForm.Get("token"))
+	return s.authenticateFields(
+		st,
+		strings.TrimSpace(r.PostForm.Get("pubkey")),
+		strings.TrimSpace(r.PostForm.Get("ts")),
+		strings.TrimSpace(r.PostForm.Get("nonce")),
+		strings.TrimSpace(r.PostForm.Get("token")),
+	)
+}
 
+func (s *RendezvousService) authenticateHeaders(st ServerState, r *http.Request) (PeerRecord, bool) {
+	return s.authenticateFields(
+		st,
+		strings.TrimSpace(r.Header.Get("X-Wgx-Pub")),
+		strings.TrimSpace(r.Header.Get("X-Wgx-Ts")),
+		strings.TrimSpace(r.Header.Get("X-Wgx-Nonce")),
+		strings.TrimSpace(r.Header.Get("X-Wgx-Token")),
+	)
+}
+
+func (s *RendezvousService) authenticateFields(st ServerState, pubB64, tsStr, nonce, token string) (PeerRecord, bool) {
 	if pubB64 == "" || tsStr == "" || token == "" || len(nonce) < 8 || len(nonce) > 128 {
 		return PeerRecord{}, false
 	}
@@ -200,6 +241,8 @@ func (s *RendezvousService) handleDownReport(peer PeerRecord) (port uint16, epoc
 	}
 
 	// Layer 1: Active peer health gate. Do NOT consume global cooldown or per-peer cooldown when another peer is healthy.
+	// Require both a recent handshake AND real post-handshake RX traffic (prevents DPI handshake-only traps
+	// where 148B/92B handshakes succeed with ~180-532B transferred but all subsequent UDP data is blackholed).
 	if st.ActiveGateEnabled && s.tunnel != nil {
 		if devStatus, statusErr := s.tunnel.Status(); statusErr == nil {
 			gateWindow := time.Duration(st.ActiveGateSec) * time.Second
@@ -211,14 +254,56 @@ func (s *RendezvousService) handleDownReport(peer PeerRecord) (port uint16, epoc
 				if age < 0 {
 					age = 0
 				}
-				if age <= gateWindow {
-					if s.logs != nil {
-						s.logs.Warn("rendezvous",
-							"rotation blocked by active-peer gate: peer %s reported down, but peer %s had handshake %ds ago",
-							peer.Name, shortKey(ps.PublicKey.Base64()), int(age.Seconds()))
-					}
-					return st.CurrentPort, st.Epoch, 0
+				if age > gateWindow {
+					continue
 				}
+				pkStr := ps.PublicKey.Base64()
+				prev, seen := s.peerTraffic[pkStr]
+				cur := prev
+				if !seen {
+					cur = peerTrafficSnapshot{
+						lastRx:        ps.RxBytes,
+						lastGrowthAt:  nowTime,
+						lastHandshake: ps.LastHandshake,
+					}
+				} else {
+					if ps.RxBytes > prev.lastRx {
+						cur.lastRx = ps.RxBytes
+						cur.lastGrowthAt = nowTime
+					} else if ps.RxBytes < prev.lastRx {
+						// Counter reset (adapter restart).
+						cur.lastRx = ps.RxBytes
+						cur.lastGrowthAt = nowTime
+					}
+					if ps.LastHandshake.After(prev.lastHandshake) {
+						cur.lastHandshake = ps.LastHandshake
+					}
+				}
+				s.peerTraffic[pkStr] = cur
+
+				if ps.RxBytes < minActiveGateRxBytes {
+					if s.logs != nil {
+						s.logs.Info("rendezvous",
+							"active-peer gate ignoring handshake-only peer %s (rx=%dB < %dB, hs=%ds ago)",
+							shortKey(pkStr), ps.RxBytes, minActiveGateRxBytes, int(age.Seconds()))
+					}
+					continue
+				}
+				if seen && nowTime.Sub(cur.lastGrowthAt) > gateWindow {
+					if s.logs != nil {
+						s.logs.Info("rendezvous",
+							"active-peer gate ignoring stalled peer %s (no rx growth for %ds, rx=%dB)",
+							shortKey(pkStr), int(nowTime.Sub(cur.lastGrowthAt).Seconds()), ps.RxBytes)
+					}
+					continue
+				}
+
+				if s.logs != nil {
+					s.logs.Warn("rendezvous",
+						"rotation blocked by active-peer gate: peer %s reported down, but peer %s had handshake %ds ago (rx=%dB)",
+						peer.Name, shortKey(pkStr), int(age.Seconds()), ps.RxBytes)
+				}
+				return st.CurrentPort, st.Epoch, 0
 			}
 		}
 	}

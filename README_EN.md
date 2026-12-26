@@ -15,7 +15,7 @@
 | Capability | Stock WireGuard | Legacy WS4W + Caddy Stack | **WGX Suite** |
 |---|---|---|---|
 | **Server Deployment** | Manual `.conf` files | WS4W WPF app + Caddy + scheduled tasks | **One-click installer / self-contained `wgx-server.exe`** (TLS + WireGuardNT + NetNat + Web UI) |
-| **UDP Port Resilience** | Static UDP port | No health gate; single-client hiccup triggers global rotation storm | **4-Layer Anti-Storm Rotation** (60s active-peer gate + dual cooldowns + 24h blacklist) |
+| **UDP Port Resilience** | Static UDP port | No health gate; single-client hiccup triggers global rotation storm | **4-Layer Anti-Storm Rotation (210s Rx-aware gate)** + **Dual-Mode UDP Obfuscation (legacy compatible)** + **`:443` TLS/WSS Fallback** |
 | **TLS & Camouflage** | None | Requires external Caddy + domain | **Lock-Free 3-Mode Hot-Swap**: `self_signed` (SPKI Pinning), `imported` (PEM/PFX), `acme` (HTTP-01 / 443 TLS-ALPN-01) |
 | **Client Pairing** | Error-prone `.conf` copy/paste | `.conf` + `.rendezvous.json` sidecar | **Single `wgx://v1/...` URI & QR Code** |
 | **Anti-Lockout & Roaming** | Takes over routes immediately | Static `/32` breaks when switching Wi-Fi/hotspot | **Safe Connect 5s Handshake Check** + **Dynamic `/32` Gateway Tracker** |
@@ -30,17 +30,19 @@
   - Embeds Microsoft-signed `wireguard.dll` (**WireGuardNT**) and a localhost Web console (`http://127.0.0.1:19090`).
   - Native HTTPS `:443` decoy rendezvous endpoint: unauthenticated `GET /` serves a clean static HTML status page (`data-node=""`), while authenticated `POST /` (X25519 + optional PSK + HMAC-SHA256) returns the active UDP port and rotation `epoch`.
   - Atomic single-file `state.json` persistence, in-memory `ListenPort` hot-swaps, and automatic Windows `NetNat` + firewall provisioning.
-  - **Single-Hop / Two-Hop / Multi-Hop Chaining (New in v1.2.0)**: the same `wgx-server.exe` runs as a direct exit node or hot-switches into a chained relay by importing the next hop's `wgx://v1/...` URI — supporting **2-hop or arbitrary N-hop chains** (`A → B → C`). Built on in-process dual WireGuard + stateful L3 NAT (TCP/UDP/ICMP, automatic TCP MSS clamping & PMTUD) with **zero client changes, independent 443 port rotation per hop, non-shrinking MTU across hops, and zero host routing table changes**.
+  - **Anti-DPI Dual-Mode UDP Obfuscation & `:443` TLS Fallback (New in v1.3.0)**: built-in `WGX-OBFS-v1` (AES-256-CTR + randomized length padding + 4B HMAC + pre-handshake junk burst) running on the same public UDP port while **transparently keeping un-obfuscated v1.0–v1.2 legacy clients working with zero changes**, plus authenticated RFC 6455 WebSocket-over-TLS tunneling multiplexed onto `:443` (unauthenticated visitors still see the static decoy page).
+  - **Single-Hop / Two-Hop / Multi-Hop Chaining (v1.2.0)**: the same `wgx-server.exe` runs as a direct exit node or hot-switches into a chained relay by importing the next hop's `wgx://v1/...` URI — supporting **2-hop or arbitrary N-hop chains** (`A → B → C`). Built on in-process dual WireGuard + stateful L3 NAT (TCP/UDP/ICMP, automatic TCP MSS clamping & PMTUD) with **zero client changes, independent 443 port rotation per hop, non-shrinking MTU across hops, and zero host routing table changes**.
 
 - **Windows Client Service & Pure-GUI Tray (`wgx-client.exe` + `wgx-tray.exe`)**
   - `WgxClient` boots in **standby (disconnected)** mode with zero route mutations until you connect; control daily connections from the tray or browser with **no UAC prompts**.
+  - **Anti-DPI Transport & Auto-Fallback (v1.3.0)**: supports `auto` (prefers obfuscated UDP, seamlessly falls back to `:443` TLS tunnel on post-handshake UDP DPI blackhole), `obfs_udp`, `tls443`, and `raw_udp`; dials pre-resolved physical IPv4 for domain rendezvous URLs to eliminate tunnel DNS deadlocks, with 180s + `RxBytes` health monitoring.
   - **Safe Connect**: brings up only the VPN internal subnet route, pulses a handshake, and promotes full/split routes only after connectivity succeeds within 5s.
   - **Pure-GUI 4-State System Tray (`-H=windowsgui`)**: Green (Connected), Gray (Standby), Amber (Connecting), Red (Service Stopped), featuring `TaskbarCreated` recovery and single-instance enforcement.
 
 - **Android Client (`wgx/android`, `dev.wgx.android`)**
   - Single-page Kotlin + Jetpack Compose Material 3 app with QR scanning and clipboard `wgx://v1/...` import.
   - Built-in SPKI certificate pinning (no Android 7+ user CA installation required) plus standard CA trust for ACME certificates.
-  - Prebuilt `libwg-go.so` across `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64` with `wgSetConfig` hot port switching and `exclude_lan` / `global` / `custom` CIDR + per-app split tunneling.
+  - Prebuilt `libwg-go.so` across `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64` with `wgSetConfig` hot port switching, native `WGX-OBFS-v1` UDP obfuscation, `:443` TLS/WebSocket tunnel fallback (`auto` mode), and `exclude_lan` / `global` / `custom` CIDR + per-app split tunneling.
 
 ---
 

@@ -24,6 +24,7 @@ type Phase1Params struct {
 	ServerPublicKey proto.Key
 	PresharedKey    proto.Key
 	Keepalive       uint16
+	MTU             uint32
 }
 
 // ClientTunnelBackend abstracts the client WireGuard adapter + route/WFP layer so automated

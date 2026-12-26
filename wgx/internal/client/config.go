@@ -34,6 +34,7 @@ type ClientState struct {
 	Profile               *proto.PairingPayload `json:"profile,omitempty"`
 	LastPort              uint16                `json:"lastPort,omitempty"`
 	LastEpoch             int64                 `json:"lastEpoch,omitempty"`
+	TransportMode         proto.TransportMode   `json:"transportMode,omitempty"`
 	RouteMode             proto.RouteMode       `json:"routeMode"`
 	CustomMode            route.CustomMode      `json:"customMode"`
 	CustomExcludeLAN      bool                  `json:"customExcludeLan"`
@@ -132,6 +133,7 @@ func newDefaultClientState() (ClientState, error) {
 	return ClientState{
 		Version:               1,
 		InterfaceName:         defaultClientInterfaceName,
+		TransportMode:         proto.TransportModeAuto,
 		RouteMode:             proto.RouteModeExcludeLAN,
 		CustomMode:            route.CustomModeBypass,
 		CustomExcludeLAN:      true,
@@ -157,6 +159,9 @@ func applyClientDefaults(st *ClientState) error {
 	}
 	if strings.TrimSpace(st.InterfaceName) == "" {
 		st.InterfaceName = defaultClientInterfaceName
+	}
+	if !st.TransportMode.Valid() {
+		st.TransportMode = proto.TransportModeAuto
 	}
 	if !st.RouteMode.Valid() {
 		st.RouteMode = proto.RouteModeExcludeLAN
@@ -244,6 +249,11 @@ func (s *ClientStore) ImportPairingURI(uri string) (proto.PairingPayload, error)
 		st.LastEpoch = 0
 		if p.RouteMode.Valid() {
 			st.RouteMode = p.RouteMode
+		}
+		if p.TransportMode.Valid() {
+			st.TransportMode = p.TransportMode
+		} else {
+			st.TransportMode = proto.TransportModeAuto
 		}
 		return nil
 	})

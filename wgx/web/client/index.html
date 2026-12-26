@@ -113,6 +113,19 @@
 
           <form id="routing-form" class="stack">
             <div class="panel">
+              <h3>抗 DPI 传输模式</h3>
+              <label class="field">
+                <span>隧道承载方式（切换后重新连接立即生效）</span>
+                <select id="rt-transport-mode">
+                  <option value="auto">auto — 自动（优先 UDP 混淆，遇 DPI 阻断自动切 :443 TLS 兜底，推荐）</option>
+                  <option value="obfs_udp">obfs_udp — 强制 UDP 混淆（高速低延迟）</option>
+                  <option value="tls443">tls443 — 强制 :443 TLS 隧道（纯 TCP 443 穿透强封锁网络）</option>
+                  <option value="raw_udp">raw_udp — 原始无混淆 WireGuard UDP（老服务端兼容）</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="panel">
               <h3>分流模式选择</h3>
               <div class="mode-grid">
                 <label class="mode-card">

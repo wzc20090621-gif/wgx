@@ -65,6 +65,17 @@ class CoreProtocolTest {
         val decoded = PairingProtocol.decode(uri)
         assertEquals(original.validated(), decoded)
 
+        // v1.3.0 obfs & transport fields round-trip cleanly alongside legacy v1 URIs.
+        val obfsPayload = original.copy(
+            obfsKey = Base64Codec.encodeStd(ByteArray(32) { (it + 9).toByte() }),
+            obfsJunk = 3,
+            obfsPad = 64,
+            transportMode = TransportMode.OBFS_UDP,
+        )
+        val obfsUri = PairingProtocol.encode(obfsPayload)
+        val obfsDecoded = PairingProtocol.decode(obfsUri)
+        assertEquals(obfsPayload.validated(), obfsDecoded)
+
         assertThrows(IllegalArgumentException::class.java) {
             PairingProtocol.decode("wgx://v2/abc")
         }
@@ -77,6 +88,44 @@ class CoreProtocolTest {
         assertThrows(IllegalArgumentException::class.java) {
             original.copy(rendezvousUrl = "ftp://example.com").validated()
         }
+    }
+
+    @Test
+    fun obfsCodecMatchesGoCrossLanguageVectorAndAntiTamper() {
+        // Exact deterministic test vector verified against Go wgx/pkg/obfs/obfs_test.go!
+        val key = ByteArray(32) { it.toByte() }
+        val codec = ObfsCodec(key, junkCount = 3, maxPad = 64)
+
+        val plain = ByteArray(32)
+        plain[0] = 4
+        for (i in 4 until 32) {
+            plain[i] = ((i * 31 + 4 * 7) and 0xFF).toByte()
+        }
+        val nonce = byteArrayOf(0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80.toByte())
+        val pad = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte())
+
+        val wrapped = codec.wrapWithNonce(plain, nonce, pad)
+        assertEquals(
+            "1020304050607080b7ee9ef7562f62e07ad3e16ffe99728898f54346ebaaed5d5180e4910eff4b18ab91db65fb8da5da419c",
+            RendezvousAuth.bytesToHex(wrapped),
+        )
+        val unwrapped = codec.unwrap(wrapped)
+        assertTrue(unwrapped != null && unwrapped.contentEquals(plain))
+
+        // Bit flip must be rejected.
+        val tampered = wrapped.copyOf()
+        tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 0x01).toByte()
+        assertEquals(null, codec.unwrap(tampered))
+
+        // Random wrap/unwrap for 148B WG Handshake Initiation + junk packet safety.
+        val initPkt = ByteArray(148).also { it[0] = 1 }
+        val obfsInit = codec.wrap(initPkt)
+        assertFalse(ObfsCodec.isRawWireGuardPacket(obfsInit))
+        assertTrue(codec.unwrap(obfsInit)?.contentEquals(initPkt) == true)
+
+        val junk = codec.makeJunkPacket()
+        assertFalse(ObfsCodec.isRawWireGuardPacket(junk))
+        assertEquals(null, codec.unwrap(junk))
     }
 
     @Test

@@ -234,6 +234,7 @@ func (w *WebServer) handleRecover(rw http.ResponseWriter, _ *http.Request) {
 func (w *WebServer) handleGetRouting(rw http.ResponseWriter, _ *http.Request) {
 	st := w.ctrl.Store().Snapshot()
 	writeClientJSON(rw, http.StatusOK, RoutingUpdate{
+		TransportMode:         st.TransportMode,
 		RouteMode:             st.RouteMode,
 		CustomMode:            st.CustomMode,
 		CustomExcludeLAN:      st.CustomExcludeLAN,

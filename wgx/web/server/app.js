@@ -143,8 +143,13 @@
         $('ov-netnat').textContent = `NetNat: ${nn.message || '--'}`;
       }
 
+      const tr = s.transport || {};
+      const trLabel = tr.obfsEnabled
+        ? `UDP 混淆已开${tr.allowLegacyRaw ? ' + 兼容老客户端' : ' (仅混淆)'} · TLS 443 ${tr.tlsBridgeEnabled ? `已开 (${tr.tlsBridgeActiveCount || 0} 在线)` : '关闭'}`
+        : `UDP 原始直连 · TLS 443 ${tr.tlsBridgeEnabled ? `已开 (${tr.tlsBridgeActiveCount || 0} 在线)` : '关闭'}`;
       const details = [
         ['运行转发模式', isChained ? '二跳级联中转（内置双 WGX + L3 NAT，免改系统路由）' : '单跳直连落地（WireGuardNT 内核态 + NetNat）'],
+        ['抗 DPI 传输状态', trLabel],
         ['服务端公钥', s.serverPublicKey],
         ['公网 Endpoint', s.publicEndpoint || '未配置（请在「端口与安全」填写）'],
         ['会合点对外 URL', s.rendezvousPublicUrl || '(自动按 Endpoint 生成)'],
@@ -193,11 +198,15 @@
         }
         const keyState = p.keyHidden ? '私钥已擦除' : '可导出配对码';
         const toggleLabel = p.enabled ? '禁用' : '启用';
+        let trBadge = '';
+        if (p.transport === 'obfs') trBadge = '<span class="pill pill-ok">OBFS</span> ';
+        else if (p.transport === 'tls443') trBadge = '<span class="pill pill-warn">TLS 443</span> ';
+        else if (p.transport === 'raw') trBadge = '<span class="pill pill-muted">RAW 兼容</span> ';
         return `
           <tr>
             <td><strong>${escapeHTML(p.name)}</strong><div class="muted" style="font-size:11px">${escapeHTML(p.publicKey.slice(0, 16))}...</div></td>
             <td><code>${escapeHTML(p.address)}</code></td>
-            <td>${statusBadge}<div class="muted" style="font-size:11px">${p.lastHandshake ? formatTime(p.lastHandshake) : '未握手'}</div></td>
+            <td>${statusBadge} ${trBadge}<div class="muted" style="font-size:11px">${p.lastHandshake ? formatTime(p.lastHandshake) : '未握手'}</div></td>
             <td><span class="muted" style="font-size:12px">↓ ${formatBytes(p.rxBytes)}<br>↑ ${formatBytes(p.txBytes)}</span></td>
             <td>${p.hasPresharedKey ? '<span class="pill pill-ok">PSK</span> ' : ''}<span class="muted" style="font-size:12px">${escapeHTML(keyState)}</span></td>
             <td>
@@ -259,10 +268,17 @@
       $('set-rot-cd').value = s.rotationCooldownSec ?? 300;
       $('set-peer-cd').value = s.perPeerCooldownSec ?? 30;
       $('set-bad-ttl').value = s.badPortTtlSec ?? 86400;
-      $('set-gate-sec').value = s.activeGateSec ?? 60;
+      $('set-gate-sec').value = s.activeGateSec ?? 210;
       $('set-gate-enabled').checked = !!s.activeGateEnabled;
       $('set-route-mode').value = s.defaultRouteMode || 'exclude_lan';
       $('set-dns').value = (s.dns || []).join(', ');
+      $('set-obfs-enabled').checked = s.obfsEnabled !== false;
+      $('set-allow-legacy-raw').checked = s.allowLegacyRaw !== false;
+      $('set-tls-bridge').checked = s.tlsBridgeEnabled !== false;
+      $('set-obfs-junk').value = s.obfsJunk ?? 3;
+      $('set-obfs-pad').value = s.obfsPad ?? 64;
+      $('set-default-transport').value = s.defaultTransportMode || 'auto';
+      $('set-regen-obfs-key').checked = false;
       $('set-page-template').value = s.pageTemplate || '';
     } catch (err) {
       showToast(err.message, true);
@@ -624,12 +640,20 @@
           activeGateSec: Number.parseInt($('set-gate-sec').value, 10),
           activeGateEnabled: $('set-gate-enabled').checked,
           defaultRouteMode: $('set-route-mode').value,
+          defaultTransportMode: $('set-default-transport').value,
+          obfsEnabled: $('set-obfs-enabled').checked,
+          allowLegacyRaw: $('set-allow-legacy-raw').checked,
+          tlsBridgeEnabled: $('set-tls-bridge').checked,
+          obfsJunk: Number.parseInt($('set-obfs-junk').value, 10) || 0,
+          obfsPad: Number.parseInt($('set-obfs-pad').value, 10) || 0,
+          regenerateObfsKey: $('set-regen-obfs-key').checked,
           dns,
           pageTemplate: $('set-page-template').value,
           newAdminToken: $('set-new-token').value.trim(),
         },
       });
       $('set-new-token').value = '';
+      $('set-regen-obfs-key').checked = false;
       showToast('服务端配置已保存并应用');
       loadAll();
     } catch (err) {

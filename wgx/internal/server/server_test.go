@@ -302,8 +302,9 @@ func TestRendezvousAntiStormRotation(t *testing.T) {
 		return proto.ParsePage(rec.Body.String())
 	}
 
-	// Layer 1: Peer B had handshake 15s ago -> Active Peer Health Gate blocks Peer A's rotation.
-	memTunnel.SetPeerHandshake(pubB, now.Add(-15*time.Second), 100, 200, netip.MustParseAddrPort("198.51.100.5:51820"))
+	// Layer 1a: Peer B had handshake 15s ago with only 320B RX (DPI handshake-only trap) -> MUST NOT block rotation!
+	// Verify first with a real active peer (4096B RX): Peer B blocks Peer A's rotation for the full 210s window.
+	memTunnel.SetPeerHandshake(pubB, now.Add(-15*time.Second), 4096, 2048, netip.MustParseAddrPort("198.51.100.5:51820"))
 	port, epoch, retry := sendDown(privA, pskA)
 	if port != 22180 || epoch != 1 || retry != 0 {
 		t.Fatalf("active gate failed to hold port: got port=%d epoch=%d retry=%v", port, epoch, retry)
@@ -312,11 +313,19 @@ func TestRendezvousAntiStormRotation(t *testing.T) {
 		t.Fatal("active gate block must not consume global LastRotationUnix")
 	}
 
-	// Advance clock so Peer B's handshake is 90s old (> 60s gate window) -> rotation proceeds.
+	// At 90s old (between 60s and 120s WireGuard rekey, still < 210s gate window), Peer B with growing RX MUST still hold the gate.
 	now = now.Add(75 * time.Second)
+	memTunnel.SetPeerHandshake(pubB, now.Add(-90*time.Second), 8192, 4096, netip.MustParseAddrPort("198.51.100.5:51820"))
+	port, epoch, retry = sendDown(privA, pskA)
+	if port != 22180 || epoch != 1 || retry != 0 {
+		t.Fatalf("active gate prematurely expired at 90s (< 210s window): got port=%d epoch=%d retry=%v", port, epoch, retry)
+	}
+
+	// DPI handshake-only peer (fresh handshake 10s ago, only 320B RX < 1024B threshold) must NOT block Peer A's rotation!
+	memTunnel.SetPeerHandshake(pubB, now.Add(-10*time.Second), 320, 180, netip.MustParseAddrPort("198.51.100.5:51820"))
 	port, epoch, retry = sendDown(privA, pskA)
 	if port == 22180 || port < 22000 || port > 22999 || epoch != 2 || retry != 0 {
-		t.Fatalf("expected rotation after gate expired, got port=%d epoch=%d retry=%v", port, epoch, retry)
+		t.Fatalf("expected rotation when other peer is DPI handshake-only (rx=320B), got port=%d epoch=%d retry=%v", port, epoch, retry)
 	}
 	st := store.Snapshot()
 	if st.CurrentPort != port || st.BadPorts[22180] <= now.Unix() {

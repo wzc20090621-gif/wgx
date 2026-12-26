@@ -16,14 +16,15 @@ import (
 )
 
 const (
-	defaultTickInterval   = 10 * time.Second
-	defaultUnhealthyAfter = 60 * time.Second
-	defaultStartupGrace   = 20 * time.Second
-	defaultRefreshGap     = 5 * time.Minute
-	defaultMinReportGap   = 30 * time.Second
-	defaultBaseBackoff    = 30 * time.Second
-	defaultMaxBackoff     = 5 * time.Minute
-	maxRendezvousRespBody = 1 << 20
+	defaultTickInterval         = 10 * time.Second
+	defaultUnhealthyAfter       = 180 * time.Second
+	defaultStartupGrace         = 20 * time.Second
+	defaultRefreshGap           = 5 * time.Minute
+	defaultMinReportGap         = 30 * time.Second
+	defaultBaseBackoff          = 30 * time.Second
+	defaultMaxBackoff           = 5 * time.Minute
+	defaultDPIBlackholeWindow   = 30 * time.Second
+	maxRendezvousRespBody       = 1 << 20
 )
 
 // LookupResult summarizes one rendezvous POST request outcome.
@@ -37,21 +38,26 @@ type LookupResult struct {
 
 // RendezvousTiming overrides monitor polling intervals (primarily for deterministic unit tests).
 type RendezvousTiming struct {
-	TickInterval   time.Duration
-	UnhealthyAfter time.Duration
-	StartupGrace   time.Duration
-	RefreshGap     time.Duration
-	MinReportGap   time.Duration
-	BaseBackoff    time.Duration
-	MaxBackoff     time.Duration
+	TickInterval       time.Duration
+	UnhealthyAfter     time.Duration
+	StartupGrace       time.Duration
+	RefreshGap         time.Duration
+	MinReportGap       time.Duration
+	BaseBackoff        time.Duration
+	MaxBackoff         time.Duration
+	DPIBlackholeWindow time.Duration
 }
 
 // MonitorCallbacks decouples RendezvousClient's self-healing loop from tunnel backend specifics.
 type MonitorCallbacks struct {
 	ActivePort      func() uint16
 	HandshakeStatus func() (time.Time, bool)
+	TrafficStats    func() (rxBytes, txBytes uint64)
 	ConnectedAt     func() time.Time
 	OnNewPort       func(port uint16, epoch int64, source string) error
+	// OnDPIBlackhole is invoked when UDP appears blocked or blackholed after handshake.
+	// Returning true signals the transport switched (e.g. to :443 TLS fallback) and resets backoff.
+	OnDPIBlackhole  func(reason string) bool
 	OnEvent         func(res LookupResult, err error)
 	Logf            func(level, msg string)
 }
@@ -123,6 +129,9 @@ func NewRendezvousClient(
 	}
 	if timing.MaxBackoff <= 0 {
 		timing.MaxBackoff = defaultMaxBackoff
+	}
+	if timing.DPIBlackholeWindow <= 0 {
+		timing.DPIBlackholeWindow = defaultDPIBlackholeWindow
 	}
 
 	return &RendezvousClient{
@@ -222,10 +231,16 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 	defer ticker.Stop()
 
 	var (
-		lastRefresh time.Time
-		lastReport  time.Time
-		nextAttempt time.Time
-		backoff     time.Duration
+		lastRefresh    time.Time
+		lastReport     time.Time
+		nextAttempt    time.Time
+		backoff        time.Duration
+		prevRx         uint64
+		prevTx         uint64
+		lastRxGrowth   time.Time
+		txOnlySince    time.Time
+		trafficInit    bool
+		unhealthyCount int
 	)
 
 	logf := cb.Logf
@@ -243,18 +258,48 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 			lastHS, hasHS := cb.HandshakeStatus()
 			connectedAt := cb.ConnectedAt()
 
+			dpiBlackhole := false
+			if cb.TrafficStats != nil {
+				rx, tx := cb.TrafficStats()
+				if !trafficInit {
+					prevRx, prevTx = rx, tx
+					trafficInit = true
+					if rx > 0 {
+						lastRxGrowth = now
+					}
+				} else {
+					if rx > prevRx {
+						lastRxGrowth = now
+						txOnlySince = time.Time{}
+					} else if tx > prevTx {
+						if txOnlySince.IsZero() {
+							txOnlySince = now
+						} else if hasHS && now.Sub(txOnlySince) >= c.timing.DPIBlackholeWindow {
+							dpiBlackhole = true
+						}
+					}
+					if rx < prevRx || tx < prevTx {
+						txOnlySince = time.Time{}
+					}
+					prevRx, prevTx = rx, tx
+				}
+			}
+
 			healthy := false
-			if hasHS {
-				if now.Sub(lastHS) < c.timing.UnhealthyAfter {
+			if !dpiBlackhole {
+				if hasHS && now.Sub(lastHS) < c.timing.UnhealthyAfter {
+					healthy = true
+				} else if !lastRxGrowth.IsZero() && now.Sub(lastRxGrowth) < c.timing.UnhealthyAfter {
+					healthy = true
+				} else if !hasHS && !connectedAt.IsZero() && now.Sub(connectedAt) < c.timing.StartupGrace {
 					healthy = true
 				}
-			} else if !connectedAt.IsZero() && now.Sub(connectedAt) < c.timing.StartupGrace {
-				healthy = true
 			}
 
 			if healthy {
 				backoff = 0
 				nextAttempt = time.Time{}
+				unhealthyCount = 0
 				if lastRefresh.IsZero() || now.Sub(lastRefresh) >= c.timing.RefreshGap {
 					res, err := c.Lookup(ctx, 5*time.Second)
 					lastRefresh = now
@@ -270,6 +315,18 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 				continue
 			}
 
+			unhealthyCount++
+			if dpiBlackhole && cb.OnDPIBlackhole != nil {
+				logf("WARN", fmt.Sprintf("detected suspected UDP DPI blackhole (tx growing with 0 rx for %s after handshake)", now.Sub(txOnlySince).Round(time.Second)))
+				if cb.OnDPIBlackhole("post-handshake UDP blackhole") {
+					backoff = 0
+					nextAttempt = time.Time{}
+					txOnlySince = time.Time{}
+					unhealthyCount = 0
+					continue
+				}
+			}
+
 			if !nextAttempt.IsZero() && now.Before(nextAttempt) {
 				continue
 			}
@@ -282,6 +339,7 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 			if readErr == nil && readRes.Port > 0 && readRes.Port != activePort {
 				backoff = 0
 				nextAttempt = time.Time{}
+				txOnlySince = time.Time{}
 				if applyErr := cb.OnNewPort(readRes.Port, readRes.Epoch, "read-check"); applyErr != nil {
 					logf("WARN", fmt.Sprintf("apply read-check port %d failed: %v", readRes.Port, applyErr))
 				}
@@ -304,10 +362,23 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 			if downErr == nil && downRes.Port > 0 && downRes.Port != activePort {
 				backoff = 0
 				nextAttempt = time.Time{}
+				txOnlySince = time.Time{}
 				if applyErr := cb.OnNewPort(downRes.Port, downRes.Epoch, "report-down"); applyErr != nil {
 					logf("WARN", fmt.Sprintf("apply rotated port %d failed: %v", downRes.Port, applyErr))
 				}
 				continue
+			}
+
+			// If UDP remains unhealthy after rotation didn't help (e.g., server gate or ISP UDP drop),
+			// allow controller to switch to :443 TLS tunnel fallback in auto mode.
+			if unhealthyCount >= 2 && cb.OnDPIBlackhole != nil {
+				if cb.OnDPIBlackhole("udp handshake/rotation failed") {
+					backoff = 0
+					nextAttempt = time.Time{}
+					txOnlySince = time.Time{}
+					unhealthyCount = 0
+					continue
+				}
 			}
 
 			if backoff == 0 {

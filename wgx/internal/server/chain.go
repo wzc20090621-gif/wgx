@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -159,7 +160,25 @@ func NewChainedTunnelBackend(opts ChainedOptions) (*ChainedTunnelBackend, error)
 		return nil, err
 	}
 
-	rvClient, err := newUpstreamRendezvousClient(profile, opts.UpstreamTiming)
+	// Pre-resolve Hop 2 rendezvous IPv4 so Hop 1 -> Hop 2 rendezvous never deadlocks on DNS issues.
+	var rvDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	if parsedRV, uErr := url.Parse(profile.RendezvousURL); uErr == nil && parsedRV.Hostname() != "" {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		rvIP, rErr := resolveUpstreamIPv4(rCtx, parsedRV.Hostname())
+		rCancel()
+		if rErr == nil && rvIP.IsValid() {
+			d := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+			rvDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				_, port, sErr := net.SplitHostPort(addr)
+				if sErr != nil {
+					return d.DialContext(ctx, network, addr)
+				}
+				return d.DialContext(ctx, "tcp4", net.JoinHostPort(rvIP.String(), port))
+			}
+		}
+	}
+
+	rvClient, err := newUpstreamRendezvousClientWithDial(profile, rvDial, opts.UpstreamTiming)
 	if err != nil {
 		return nil, fmt.Errorf("init upstream rendezvous client: %w", err)
 	}
@@ -463,6 +482,11 @@ func (b *ChainedTunnelBackend) startLoops(ctx context.Context) {
 				b.mu.RLock()
 				defer b.mu.RUnlock()
 				return b.lastHandshake, b.hasHandshake
+			},
+			TrafficStats: func() (uint64, uint64) {
+				b.mu.RLock()
+				defer b.mu.RUnlock()
+				return b.rxBytes, b.txBytes
 			},
 			StartedAt: func() time.Time {
 				b.mu.RLock()

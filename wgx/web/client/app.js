@@ -105,7 +105,7 @@
         ['服务端节点', `${s.profile.endpoint}:${s.profile.initialPort}`],
         ['会合点 URL', s.profile.rendezvousUrl],
         ['证书校验', s.profile.pinned ? `SPKI Pinning (${s.profile.pinCount} 条)` : '系统标准 CA'],
-        ['PSK 绑定', s.profile.hasPsk ? '已启用' : '未启用'],
+        ['PSK / 混淆', `${s.profile.hasPsk ? 'PSK 已启用' : '无 PSK'} · ${s.profile.hasObfs ? '已下发混淆密钥' : '无混淆密钥（兼容老服务端）'}`],
       ];
       $('profile-summary').innerHTML = items
         .map(([k, v]) => `<div class="kv-item"><div class="kv-k">${escapeHTML(k)}</div><div class="kv-v">${escapeHTML(v)}</div></div>`)
@@ -123,8 +123,12 @@
       safeAlert.classList.add('hidden');
     }
 
-    $('st-port').textContent = s.activePort ? `${s.activePort} / UDP` : '--';
-    $('st-epoch').textContent = `Epoch #${s.activeEpoch || 0}`;
+    const activeTr = s.activeTransport || s.transportMode || 'auto';
+    const trTag = activeTr === 'tls443'
+      ? `TLS 443 兜底${s.tlsBridgeConnected ? ' (已连通)' : ' (重连中)'}`
+      : (activeTr === 'obfs_udp' ? 'OBFS UDP' : (activeTr === 'raw_udp' ? 'RAW UDP' : activeTr));
+    $('st-port').textContent = activeTr === 'tls443' ? '443 / TLS' : (s.activePort ? `${s.activePort} / UDP` : '--');
+    $('st-epoch').textContent = `Epoch #${s.activeEpoch || 0} · ${trTag}`;
     $('st-hs').textContent = s.lastHandshake ? new Date(s.lastHandshake).toLocaleTimeString() : '从未';
     if (s.lastLookup) {
       const ms = Math.round((s.lastLookup.latency || 0) / 1e6);
@@ -168,6 +172,7 @@
   async function loadRouting() {
     try {
       const r = await api('/api/routing');
+      $('rt-transport-mode').value = r.transportMode || 'auto';
       const radio = document.querySelector(`input[name="routeMode"][value="${r.routeMode || 'exclude_lan'}"]`);
       if (radio) radio.checked = true;
       $('rt-custom-mode').value = r.customMode || 'bypass';
@@ -204,6 +209,7 @@
     const modeRadio = document.querySelector('input[name="routeMode"]:checked');
     const splitLines = (txt) => txt.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     return {
+      transportMode: $('rt-transport-mode').value || 'auto',
       routeMode: modeRadio ? modeRadio.value : 'exclude_lan',
       customMode: $('rt-custom-mode').value,
       customExcludeLan: $('rt-custom-exclude-lan').checked,

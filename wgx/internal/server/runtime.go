@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"wgx/pkg/obfs"
+	"wgx/pkg/proto"
+	"wgx/pkg/tlsbridge"
 	"wgx/pkg/tlsmanager"
 )
 
@@ -41,6 +44,7 @@ type Runtime struct {
 	tunnel    *SwitchableTunnelBackend
 	netNat    NetNatManager
 	rv        *RendezvousService
+	tlsBridge *tlsbridge.ServerBridge
 	web       *WebServer
 
 	tunnelOpMu sync.Mutex
@@ -144,6 +148,21 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	}
 	rt.rv = rv
 
+	rt.tlsBridge = tlsbridge.NewServerBridge(rt.resolveWireGuardTargetUDP, func(lvl, msg string) {
+		logs.Logf(lvl, "tls443", "%s", msg)
+	})
+	rv.SetWebSocketHandler(func(w http.ResponseWriter, r *http.Request, peer PeerRecord) {
+		snap := rt.store.Snapshot()
+		if !snap.TLSBridgeEnabled {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(proto.RenderPage(snap.PageTemplate, 0, 0, 0)))
+			return
+		}
+		rt.tlsBridge.ServeAuthenticatedUpgrade(w, r, peer.Name)
+	})
+
 	rt.web = NewWebServer(store, tlsMgr, rt.tunnel, rv, rt.netNat, logs, WebHooks{
 		OnRendezvousRebind: rt.RebindRendezvous,
 		OnFirewallSync: func(portStart, portEnd uint16, rvListenAddr string) {
@@ -170,6 +189,22 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		},
 		OnUpstreamSync: func(ctx context.Context) (UpstreamLookupResult, error) {
 			return rt.SyncUpstream(ctx)
+		},
+		OnObfsPolicyChanged: func() error {
+			return rt.ApplyObfsPolicy()
+		},
+		GetTransportStatus: func() TransportStatusSnapshot {
+			return rt.TransportStatus()
+		},
+		LookupTLSBridgeSession: func(localPort uint16) (string, bool) {
+			if rt.tlsBridge == nil {
+				return "", false
+			}
+			info, ok := rt.tlsBridge.LookupByLocalPort(localPort)
+			if !ok {
+				return "", false
+			}
+			return info.RemoteAddr, true
 		},
 	})
 
@@ -231,6 +266,52 @@ func (rt *Runtime) ReconfigureTunnel() error {
 		return addrErr
 	}
 
+	useRelay := st.ObfsEnabled && strings.TrimSpace(st.ObfsKey) != ""
+	var (
+		internalPort uint16
+		obfsCodec    *obfs.Codec
+	)
+	if useRelay {
+		var cErr error
+		obfsCodec, cErr = obfs.NewCodecFromBase64(st.ObfsKey, st.ObfsJunk, st.ObfsPad)
+		if cErr != nil {
+			rt.logs.Warn("obfs", "invalid obfs codec config (%v); falling back to direct UDP without relay", cErr)
+			useRelay = false
+		} else {
+			p, pErr := pickFreeInternalUDPPort(st.PortPoolStart, st.PortPoolEnd)
+			if pErr != nil {
+				rt.logs.Warn("obfs", "failed to pick internal UDP port (%v); falling back to direct UDP", pErr)
+				useRelay = false
+			} else {
+				internalPort = p
+				devCfg.ListenPort = internalPort
+			}
+		}
+	}
+
+	wrapWithRelay := func(inner TunnelBackend) TunnelBackend {
+		if !useRelay {
+			return inner
+		}
+		rb, rErr := NewRelayTunnelBackend(inner, internalPort, obfs.RelayConfig{
+			ListenAddr:     fmt.Sprintf(":%d", st.CurrentPort),
+			Codec:          obfsCodec,
+			AllowLegacyRaw: st.AllowLegacyRaw,
+			Logf: func(lvl, msg string) {
+				rt.logs.Logf(lvl, "obfs", "%s", msg)
+			},
+		})
+		if rErr != nil {
+			rt.logs.Error("obfs", "failed to bind dual-mode UDP relay on :%d (%v); reverting inner backend to :%d",
+				st.CurrentPort, rErr, st.CurrentPort)
+			_ = inner.UpdateListenPort(st.CurrentPort)
+			return inner
+		}
+		rt.logs.Info("obfs", "dual-mode UDP relay active on :%d -> 127.0.0.1:%d (obfs=on, allowLegacyRaw=%v, junk=%d, pad=%d)",
+			st.CurrentPort, internalPort, st.AllowLegacyRaw, st.ObfsJunk, st.ObfsPad)
+		return rb
+	}
+
 	if st.Upstream.Enabled && st.Upstream.Profile != nil {
 		chained, cErr := NewChainedTunnelBackend(ChainedOptions{
 			DownstreamSubnet:    srvAddr.Masked(),
@@ -252,7 +333,7 @@ func (rt *Runtime) ReconfigureTunnel() error {
 			return cErr
 		}
 		rt.tunnelErr = ""
-		rt.tunnel.Replace(chained)
+		rt.tunnel.Replace(wrapWithRelay(chained))
 		return nil
 	}
 
@@ -265,16 +346,81 @@ func (rt *Runtime) ReconfigureTunnel() error {
 		rt.tunnel.Replace(memFallback)
 	} else {
 		rt.tunnelErr = ""
-		rt.tunnel.Replace(winBackend)
+		rt.tunnel.Replace(wrapWithRelay(winBackend))
 	}
 	nnStatus := rt.netNat.Ensure(st.NetNatName, st.Subnet)
 	rt.logs.Info("netnat", "status: %s", nnStatus.Message)
 	return nil
 }
 
+// ApplyObfsPolicy hot-updates the running DualModeUDPRelay when obfuscation settings change,
+// or reconfigures the tunnel backend if obfuscation was toggled on/off.
+func (rt *Runtime) ApplyObfsPolicy() error {
+	if rt.opts.NoTunnel {
+		return nil
+	}
+	st := rt.store.Snapshot()
+	cur := rt.tunnel.Current()
+	rb, isRelay := cur.(*RelayTunnelBackend)
+
+	if st.ObfsEnabled && isRelay && rb != nil {
+		codec, err := obfs.NewCodecFromBase64(st.ObfsKey, st.ObfsJunk, st.ObfsPad)
+		if err != nil {
+			return err
+		}
+		if err := rb.UpdateObfsPolicy(codec, st.AllowLegacyRaw); err != nil {
+			return err
+		}
+		rt.logs.Info("obfs", "hot-updated dual-mode UDP relay policy (allowLegacyRaw=%v, junk=%d, pad=%d)",
+			st.AllowLegacyRaw, st.ObfsJunk, st.ObfsPad)
+		return nil
+	}
+	if st.ObfsEnabled != isRelay {
+		return rt.ReconfigureTunnel()
+	}
+	return nil
+}
+
+// TransportStatus returns live obfuscation, legacy compatibility, and :443 TLS bridge metrics.
+func (rt *Runtime) TransportStatus() TransportStatusSnapshot {
+	st := rt.store.Snapshot()
+	snap := TransportStatusSnapshot{
+		ObfsEnabled:      st.ObfsEnabled,
+		AllowLegacyRaw:   st.AllowLegacyRaw,
+		TLSBridgeEnabled: st.TLSBridgeEnabled,
+		ObfsJunk:         st.ObfsJunk,
+		ObfsPad:          st.ObfsPad,
+	}
+	if rb, ok := rt.tunnel.Current().(*RelayTunnelBackend); ok && rb != nil {
+		snap.RelayActive = true
+		snap.Relay = rb.RelayStats()
+	}
+	if rt.tlsBridge != nil {
+		snap.TLSBridgeActiveCount = rt.tlsBridge.ActiveCount()
+	}
+	return snap
+}
+
+func (rt *Runtime) resolveWireGuardTargetUDP() (*net.UDPAddr, error) {
+	if rt.tunnel != nil {
+		cur := rt.tunnel.Current()
+		if rb, ok := cur.(*RelayTunnelBackend); ok && rb != nil {
+			return rb.InternalUDPAddr(), nil
+		}
+		if st, err := rt.tunnel.Status(); err == nil && st.ListenPort > 0 {
+			return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(st.ListenPort)}, nil
+		}
+	}
+	st := rt.store.Snapshot()
+	if st.CurrentPort > 0 {
+		return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(st.CurrentPort)}, nil
+	}
+	return nil, errors.New("no active WireGuard UDP listen port")
+}
+
 // ApplyUpstreamNATConfig hot-updates the active chained router's MTU and peer-to-peer settings.
 func (rt *Runtime) ApplyUpstreamNATConfig(mtu uint32, allowP2P bool) error {
-	if chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend); ok && chained != nil {
+	if chained := unwrapChainedBackend(rt.tunnel.Current()); chained != nil {
 		return chained.UpdateNATConfig(mtu, allowP2P)
 	}
 	return nil
@@ -282,8 +428,8 @@ func (rt *Runtime) ApplyUpstreamNATConfig(mtu uint32, allowP2P bool) error {
 
 // SyncUpstream triggers an immediate read-only rendezvous lookup and handshake pulse against Hop 2.
 func (rt *Runtime) SyncUpstream(ctx context.Context) (UpstreamLookupResult, error) {
-	chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend)
-	if !ok || chained == nil {
+	chained := unwrapChainedBackend(rt.tunnel.Current())
+	if chained == nil {
 		return UpstreamLookupResult{}, errors.New("二跳级联模式当前未运行")
 	}
 	return chained.SyncUpstream(ctx)
@@ -292,7 +438,7 @@ func (rt *Runtime) SyncUpstream(ctx context.Context) (UpstreamLookupResult, erro
 // UpstreamStatus returns the live redacted status of Hop 2 upstream chaining.
 func (rt *Runtime) UpstreamStatus() UpstreamStatusSnapshot {
 	st := rt.store.Snapshot()
-	if chained, ok := rt.tunnel.Current().(*ChainedTunnelBackend); ok && chained != nil {
+	if chained := unwrapChainedBackend(rt.tunnel.Current()); chained != nil {
 		return chained.UpstreamStatus(st.Upstream)
 	}
 	return BuildStaticUpstreamStatus(st.Upstream, rt.opts.NoTunnel)
@@ -494,6 +640,9 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 		_ = h01Ln.Close()
 	}
 
+	if rt.tlsBridge != nil {
+		_ = rt.tlsBridge.Close()
+	}
 	rt.wg.Wait()
 	if rt.tunnel != nil {
 		_ = rt.tunnel.Close()

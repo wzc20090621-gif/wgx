@@ -12,8 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"wgx/pkg/obfs"
 	"wgx/pkg/proto"
 	"wgx/pkg/route"
+	"wgx/pkg/tlsbridge"
 )
 
 // ConnectionState represents the current lifecycle stage of wgx-client's tunnel.
@@ -38,9 +40,10 @@ type ControllerOptions struct {
 	Clock                      func() time.Time
 }
 
-// RoutingUpdate holds user-editable split-tunnel and proxy preferences.
+// RoutingUpdate holds user-editable split-tunnel, transport, and proxy preferences.
 type RoutingUpdate struct {
-	RouteMode             proto.RouteMode  `json:"routeMode"`
+	TransportMode         proto.TransportMode `json:"transportMode,omitempty"`
+	RouteMode             proto.RouteMode     `json:"routeMode"`
 	CustomMode            route.CustomMode `json:"customMode"`
 	CustomExcludeLAN      bool             `json:"customExcludeLan"`
 	CustomCIDRs           []string         `json:"customCidrs"`
@@ -71,8 +74,11 @@ type StatusSnapshot struct {
 	RxRateBps       uint64                `json:"rxRateBps"`
 	TxRateBps       uint64                `json:"txRateBps"`
 	LastLookup      *LookupResult         `json:"lastLookup,omitempty"`
-	LastError       string                `json:"lastError,omitempty"`
-	RouteMode       proto.RouteMode       `json:"routeMode"`
+	LastError          string                `json:"lastError,omitempty"`
+	TransportMode      proto.TransportMode   `json:"transportMode"`
+	ActiveTransport    string                `json:"activeTransport,omitempty"`
+	TLSBridgeConnected bool                  `json:"tlsBridgeConnected"`
+	RouteMode          proto.RouteMode       `json:"routeMode"`
 	CustomMode      route.CustomMode      `json:"customMode"`
 	SafeConnect     bool                  `json:"safeConnect"`
 	KillSwitch      bool                  `json:"killSwitch"`
@@ -97,8 +103,10 @@ type ProfileSummary struct {
 	SNI           string          `json:"sni,omitempty"`
 	Pinned        bool            `json:"pinned"`
 	PinCount      int             `json:"pinCount"`
-	DefaultRoute  proto.RouteMode `json:"defaultRoute"`
-	HasPSK        bool            `json:"hasPsk"`
+	DefaultRoute  proto.RouteMode     `json:"defaultRoute"`
+	DefaultTransp proto.TransportMode `json:"defaultTransport,omitempty"`
+	HasPSK        bool                `json:"hasPsk"`
+	HasObfs       bool                `json:"hasObfs"`
 }
 
 // DiagnosticBundle is the sanitized export bundle with all private secrets stripped.
@@ -125,6 +133,8 @@ type Controller struct {
 	mu              sync.RWMutex
 	connState       ConnectionState
 	tunnel          ClientTunnelBackend
+	obfsProxy       *obfs.ClientObfsProxy
+	tlsBridge       *tlsbridge.ClientBridge
 	dnsProxy        *route.DNSProxy
 	localProxy      *route.LocalProxy
 	rvClient        *RendezvousClient
@@ -132,8 +142,12 @@ type Controller struct {
 	sessionWG       sync.WaitGroup
 	attemptStart    time.Time
 	connectedAt     time.Time
+	clientPriv      proto.Key
 	serverPub       proto.Key
+	psk             proto.Key
 	endpointIP      netip.Addr
+	rvIP            netip.Addr
+	activeTransport string
 	activePort      uint16
 	activeEpoch     int64
 	lastLookup      *LookupResult
@@ -225,7 +239,7 @@ func (c *Controller) Connect(ctx context.Context) error {
 		return errors.New("no pairing profile configured; import a wgx://v1/... string first")
 	}
 
-	epIP, bypassIPs, err := resolveServerBypassIPs(ctx, st.Profile)
+	epIP, rvIP, bypassIPs, err := resolveServerBypassIPs(ctx, st.Profile)
 	if err != nil {
 		return err
 	}
@@ -254,7 +268,7 @@ func (c *Controller) Connect(ctx context.Context) error {
 		return err
 	}
 
-	rvClient, err := NewRendezvousClient(*st.Profile, nil, c.opts.RendezvousTiming)
+	rvClient, err := NewRendezvousClient(*st.Profile, directIPv4DialContext(rvIP), c.opts.RendezvousTiming)
 	if err != nil {
 		return err
 	}
@@ -262,8 +276,11 @@ func (c *Controller) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	c.connState = StatePreflight
 	c.lastError = ""
+	c.clientPriv = cPriv
 	c.serverPub = sPub
+	c.psk = psk
 	c.endpointIP = epIP
+	c.rvIP = rvIP
 	c.mu.Unlock()
 
 	// Step 1: Pre-flight read-only port lookup BEFORE touching tunnel routes.
@@ -290,22 +307,94 @@ func (c *Controller) Connect(ctx context.Context) error {
 			lookupErr, activePort)
 	}
 
-	// Step 2: Start Phase 1 (VPN subnet route only — normal internet unaffected).
+	// Step 2: Select transport (obfs_udp / tls443 / raw_udp) and start local proxy if needed.
+	desiredTransport := selectInitialTransport(st.TransportMode, st.Profile)
+	wgEndpointIP := epIP
+	wgEndpointPort := activePort
+	var targetMTU uint32
+	var obfsPx *obfs.ClientObfsProxy
+	var tlsBr *tlsbridge.ClientBridge
+
+	if !c.opts.NoTunnel {
+		switch desiredTransport {
+		case "obfs_udp":
+			junk := st.Profile.ObfsJunk
+			if junk <= 0 {
+				junk = obfs.DefaultJunkCount
+			}
+			pad := st.Profile.ObfsPad
+			if pad <= 0 {
+				pad = obfs.DefaultMaxPad
+			}
+			codec, cErr := obfs.NewCodecFromBase64(st.Profile.ObfsKey, junk, pad)
+			if cErr != nil {
+				c.logs.Warn("obfs", "invalid obfs key (%v); falling back to raw_udp", cErr)
+				desiredTransport = "raw_udp"
+			} else {
+				px, pErr := obfs.NewClientObfsProxy(codec, netip.AddrPortFrom(epIP, activePort))
+				if pErr != nil {
+					c.logs.Warn("obfs", "start local obfs proxy failed (%v); falling back to raw_udp", pErr)
+					desiredTransport = "raw_udp"
+				} else {
+					obfsPx = px
+					obfsPx.SendJunkBurst()
+					localAP := obfsPx.LocalAddrPort()
+					wgEndpointIP = localAP.Addr()
+					wgEndpointPort = localAP.Port()
+					targetMTU = 1320
+					c.logs.Info("obfs", "obfuscated UDP proxy active %s -> %s:%d (junk=%d, pad=%d, mtu=%d)",
+						localAP, epIP, activePort, junk, pad, targetMTU)
+				}
+			}
+		case "tls443":
+			br, bErr := tlsbridge.NewClientBridge(tlsbridge.ClientConfig{
+				RendezvousURL: st.Profile.RendezvousURL,
+				ServerIP:      rvIP,
+				SNI:           st.Profile.SNI,
+				Pins:          st.Profile.Pins,
+				ClientPriv:    cPriv,
+				ServerPub:     sPub,
+				PSK:           psk,
+				Logf:          func(lvl, msg string) { c.logs.Logf(lvl, "tls443", "%s", msg) },
+			})
+			if bErr != nil {
+				c.resetRuntimeState(StateDisconnected, bErr.Error())
+				return fmt.Errorf("start :443 TLS tunnel bridge: %w", bErr)
+			}
+			tlsBr = br
+			_ = tlsBr.WaitConnected(ctx, 4*time.Second)
+			localAP := tlsBr.LocalAddrPort()
+			wgEndpointIP = localAP.Addr()
+			wgEndpointPort = localAP.Port()
+			targetMTU = 1280
+			c.logs.Info("tls443", "TLS-443 tunnel bridge active %s -> %s (connected=%v, mtu=%d)",
+				localAP, rvIP, tlsBr.Connected(), targetMTU)
+		}
+	}
+
+	// Start Phase 1 (VPN subnet route only — normal internet unaffected).
 	tunnel := c.makeTunnelBackend()
 	attemptStart := c.now()
 	p1 := Phase1Params{
 		InterfaceName:   st.InterfaceName,
 		ClientIP:        clientIP,
 		VPNSubnet:       vpnSubnet,
-		EndpointIP:      epIP,
-		EndpointPort:    activePort,
+		EndpointIP:      wgEndpointIP,
+		EndpointPort:    wgEndpointPort,
 		PinnedBypassIPs: bypassIPs,
 		PrivateKey:      cPriv,
 		ServerPublicKey: sPub,
 		PresharedKey:    psk,
 		Keepalive:       25,
+		MTU:             targetMTU,
 	}
 	if err := tunnel.StartPhase1(p1); err != nil {
+		if obfsPx != nil {
+			_ = obfsPx.Close()
+		}
+		if tlsBr != nil {
+			_ = tlsBr.Close()
+		}
 		_ = tunnel.Close()
 		c.resetRuntimeState(StateDisconnected, err.Error())
 		return fmt.Errorf("start WireGuard Phase 1: %w", err)
@@ -315,6 +404,9 @@ func (c *Controller) Connect(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.tunnel = tunnel
+	c.obfsProxy = obfsPx
+	c.tlsBridge = tlsBr
+	c.activeTransport = desiredTransport
 	c.rvClient = rvClient
 	c.sessionCancel = sessionCancel
 	c.attemptStart = attemptStart
@@ -392,6 +484,7 @@ func (c *Controller) EmergencyRecover() error {
 
 	c.stopSessionLoopsLocked()
 	c.stopProxiesLocked()
+	c.stopTransportBridgesLocked()
 
 	c.mu.Lock()
 	tunnel := c.tunnel
@@ -415,6 +508,9 @@ func (c *Controller) SaveRouting(req RoutingUpdate) error {
 
 	if !req.RouteMode.Valid() {
 		return fmt.Errorf("invalid route mode %q", req.RouteMode)
+	}
+	if req.TransportMode != "" && !req.TransportMode.Valid() {
+		return fmt.Errorf("invalid transport mode %q", req.TransportMode)
 	}
 	if req.CustomMode == "" {
 		req.CustomMode = route.CustomModeBypass
@@ -450,6 +546,9 @@ func (c *Controller) SaveRouting(req RoutingUpdate) error {
 	}
 
 	updated, err := c.store.Update(func(cur *ClientState) error {
+		if req.TransportMode != "" {
+			cur.TransportMode = req.TransportMode
+		}
 		cur.RouteMode = req.RouteMode
 		cur.CustomMode = req.CustomMode
 		cur.CustomExcludeLAN = req.CustomExcludeLAN
@@ -517,6 +616,8 @@ func (c *Controller) Status() StatusSnapshot {
 	c.mu.RLock()
 	connState := c.connState
 	tunnel := c.tunnel
+	tlsBridge := c.tlsBridge
+	activeTransport := c.activeTransport
 	dnsProxy := c.dnsProxy
 	localProxy := c.localProxy
 	activePort := c.activePort
@@ -558,9 +659,12 @@ func (c *Controller) Status() StatusSnapshot {
 		TxBytes:         txBytes,
 		RxRateBps:       rxRate,
 		TxRateBps:       txRate,
-		LastLookup:      lastLookupCopy,
-		LastError:       lastErr,
-		RouteMode:       st.RouteMode,
+		LastLookup:         lastLookupCopy,
+		LastError:          lastErr,
+		TransportMode:      st.TransportMode,
+		ActiveTransport:    activeTransport,
+		TLSBridgeConnected: tlsBridge != nil && tlsBridge.Connected(),
+		RouteMode:          st.RouteMode,
 		CustomMode:      st.CustomMode,
 		SafeConnect:     st.SafeConnect,
 		KillSwitch:      st.KillSwitch,
@@ -596,7 +700,9 @@ func (c *Controller) Status() StatusSnapshot {
 			Pinned:        len(st.Profile.Pins) > 0,
 			PinCount:      len(st.Profile.Pins),
 			DefaultRoute:  st.Profile.RouteMode,
+			DefaultTransp: st.Profile.TransportMode,
 			HasPSK:        strings.TrimSpace(st.Profile.PresharedKey) != "",
+			HasObfs:       strings.TrimSpace(st.Profile.ObfsKey) != "",
 		}
 	}
 	if tunnel != nil {
@@ -761,6 +867,11 @@ func (c *Controller) startSessionLoops(sessionCtx context.Context, rvClient *Ren
 				defer c.mu.RUnlock()
 				return c.lastHandshake, c.hasHandshake
 			},
+			TrafficStats: func() (uint64, uint64) {
+				c.mu.RLock()
+				defer c.mu.RUnlock()
+				return c.rxBytes, c.txBytes
+			},
 			ConnectedAt: func() time.Time {
 				c.mu.RLock()
 				defer c.mu.RUnlock()
@@ -771,11 +882,23 @@ func (c *Controller) startSessionLoops(sessionCtx context.Context, rvClient *Ren
 				sPub := c.serverPub
 				epIP := c.endpointIP
 				oldPort := c.activePort
+				curTr := c.activeTransport
+				obfsPx := c.obfsProxy
 				c.mu.RUnlock()
 
-				ep := netip.AddrPortFrom(epIP, port)
-				if err := tunnel.UpdateEndpoint(sPub, ep, 25, true); err != nil {
-					return err
+				switch {
+				case curTr == "tls443":
+					// Active :443 TLS tunnel does not depend on UDP port; just update stored port/epoch.
+				case curTr == "obfs_udp" && obfsPx != nil:
+					if err := obfsPx.UpdateRemote(netip.AddrPortFrom(epIP, port)); err != nil {
+						return err
+					}
+					_ = tunnel.PulseHandshake(sPub, 25)
+				default:
+					ep := netip.AddrPortFrom(epIP, port)
+					if err := tunnel.UpdateEndpoint(sPub, ep, 25, true); err != nil {
+						return err
+					}
 				}
 				c.mu.Lock()
 				c.activePort = port
@@ -787,9 +910,12 @@ func (c *Controller) startSessionLoops(sessionCtx context.Context, rvClient *Ren
 					cur.LastEpoch = epoch
 					return nil
 				})
-				c.logs.Info("rendezvous", "hot-switched endpoint UDP %d -> %d (epoch=%d, via=%s)",
-					oldPort, port, epoch, source)
+				c.logs.Info("rendezvous", "hot-switched endpoint UDP %d -> %d (epoch=%d, via=%s, transport=%s)",
+					oldPort, port, epoch, source, curTr)
 				return nil
+			},
+			OnDPIBlackhole: func(reason string) bool {
+				return c.tryAutoFallbackToTLS443(sessionCtx, tunnel, reason)
 			},
 			OnEvent: func(res LookupResult, err error) {
 				c.recordLookup(res, err)
@@ -871,6 +997,7 @@ func (c *Controller) startSessionLoops(sessionCtx context.Context, rvClient *Ren
 func (c *Controller) disconnectLocked(reason string) {
 	c.stopSessionLoopsLocked()
 	c.stopProxiesLocked()
+	c.stopTransportBridgesLocked()
 
 	c.mu.Lock()
 	tunnel := c.tunnel
@@ -915,10 +1042,117 @@ func (c *Controller) stopProxiesLocked() {
 	}
 }
 
+func (c *Controller) stopTransportBridgesLocked() {
+	c.mu.Lock()
+	obfsPx := c.obfsProxy
+	tlsBr := c.tlsBridge
+	c.obfsProxy = nil
+	c.tlsBridge = nil
+	c.activeTransport = ""
+	c.mu.Unlock()
+
+	if obfsPx != nil {
+		_ = obfsPx.Close()
+	}
+	if tlsBr != nil {
+		_ = tlsBr.Close()
+	}
+}
+
+func selectInitialTransport(mode proto.TransportMode, profile *proto.PairingPayload) string {
+	hasObfs := profile != nil && strings.TrimSpace(profile.ObfsKey) != ""
+	switch mode {
+	case proto.TransportModeRawUDP:
+		return "raw_udp"
+	case proto.TransportModeTLS443:
+		return "tls443"
+	case proto.TransportModeObfsUDP:
+		if hasObfs {
+			return "obfs_udp"
+		}
+		return "raw_udp"
+	default: // auto
+		if hasObfs {
+			return "obfs_udp"
+		}
+		return "raw_udp"
+	}
+}
+
+func (c *Controller) tryAutoFallbackToTLS443(ctx context.Context, tunnel ClientTunnelBackend, reason string) bool {
+	st := c.store.Snapshot()
+	if st.TransportMode != proto.TransportModeAuto || st.Profile == nil {
+		return false
+	}
+
+	c.mu.RLock()
+	curTr := c.activeTransport
+	rvIP := c.rvIP
+	cPriv := c.clientPriv
+	sPub := c.serverPub
+	psk := c.psk
+	c.mu.RUnlock()
+
+	if curTr == "tls443" {
+		return false
+	}
+	if c.opts.NoTunnel {
+		c.mu.Lock()
+		c.activeTransport = "tls443"
+		c.mu.Unlock()
+		c.logs.Warn("tls443", "auto-fallback switched to :443 TLS tunnel (reason=%s, simulated)", reason)
+		return true
+	}
+
+	br, err := tlsbridge.NewClientBridge(tlsbridge.ClientConfig{
+		RendezvousURL: st.Profile.RendezvousURL,
+		ServerIP:      rvIP,
+		SNI:           st.Profile.SNI,
+		Pins:          st.Profile.Pins,
+		ClientPriv:    cPriv,
+		ServerPub:     sPub,
+		PSK:           psk,
+		Logf:          func(lvl, msg string) { c.logs.Logf(lvl, "tls443", "%s", msg) },
+	})
+	if err != nil {
+		c.logs.Warn("tls443", "auto-fallback init failed: %v", err)
+		return false
+	}
+	if !br.WaitConnected(ctx, 5*time.Second) {
+		_ = br.Close()
+		c.logs.Warn("tls443", "auto-fallback to :443 TLS tunnel timed out (server may not support or enable TLS-443)")
+		return false
+	}
+
+	if err := tunnel.UpdateEndpoint(sPub, br.LocalAddrPort(), 25, true); err != nil {
+		_ = br.Close()
+		c.logs.Warn("tls443", "auto-fallback UpdateEndpoint failed: %v", err)
+		return false
+	}
+
+	c.mu.Lock()
+	oldObfs := c.obfsProxy
+	oldTLS := c.tlsBridge
+	c.obfsProxy = nil
+	c.tlsBridge = br
+	c.activeTransport = "tls443"
+	c.mu.Unlock()
+
+	if oldObfs != nil {
+		_ = oldObfs.Close()
+	}
+	if oldTLS != nil {
+		_ = oldTLS.Close()
+	}
+	c.logs.Warn("tls443", "auto-fallback switched to :443 TLS tunnel seamlessly (reason=%s)", reason)
+	return true
+}
+
 func (c *Controller) resetRuntimeState(state ConnectionState, errMsg string) {
 	c.mu.Lock()
 	c.connState = state
 	c.lastError = errMsg
+	c.activeTransport = ""
 	c.activePort = 0
 	c.activeEpoch = 0
 	c.connectedAt = time.Time{}
@@ -958,23 +1192,41 @@ func (c *Controller) makeTunnelBackend() ClientTunnelBackend {
 	return newPlatformClientTunnel(c.logs)
 }
 
-func resolveServerBypassIPs(ctx context.Context, profile *proto.PairingPayload) (netip.Addr, []netip.Addr, error) {
-	epIP, err := resolveHostIPv4(ctx, profile.Endpoint)
+func resolveServerBypassIPs(ctx context.Context, profile *proto.PairingPayload) (epIP netip.Addr, rvIP netip.Addr, bypass []netip.Addr, err error) {
+	epIP, err = resolveHostIPv4(ctx, profile.Endpoint)
 	if err != nil {
-		return netip.Addr{}, nil, fmt.Errorf("resolve server endpoint %q: %w", profile.Endpoint, err)
+		return netip.Addr{}, netip.Addr{}, nil, fmt.Errorf("resolve server endpoint %q: %w", profile.Endpoint, err)
 	}
+	rvIP = epIP
 	seen := map[netip.Addr]bool{epIP: true}
-	bypass := []netip.Addr{epIP}
+	bypass = []netip.Addr{epIP}
 
 	if parsed, uErr := url.Parse(profile.RendezvousURL); uErr == nil {
 		if rvHost := parsed.Hostname(); rvHost != "" {
-			if rvIP, rErr := resolveHostIPv4(ctx, rvHost); rErr == nil && !seen[rvIP] {
-				seen[rvIP] = true
-				bypass = append(bypass, rvIP)
+			if resolvedRV, rErr := resolveHostIPv4(ctx, rvHost); rErr == nil {
+				rvIP = resolvedRV
+				if !seen[resolvedRV] {
+					seen[resolvedRV] = true
+					bypass = append(bypass, resolvedRV)
+				}
 			}
 		}
 	}
-	return epIP, bypass, nil
+	return epIP, rvIP, bypass, nil
+}
+
+func directIPv4DialContext(targetIP netip.Addr) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !targetIP.IsValid() {
+		return nil
+	}
+	d := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return d.DialContext(ctx, network, addr)
+		}
+		return d.DialContext(ctx, "tcp4", net.JoinHostPort(targetIP.String(), port))
+	}
 }
 
 func resolveHostIPv4(ctx context.Context, host string) (netip.Addr, error) {

@@ -23,6 +23,7 @@ data class VpnSnapshot(
     val connState: TunnelConnState = TunnelConnState.DISCONNECTED,
     val activePort: Int = 0,
     val activeEpoch: Long = 0L,
+    val activeTransport: String = "",
     val lastHandshakeEpochSec: Long = 0L,
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,

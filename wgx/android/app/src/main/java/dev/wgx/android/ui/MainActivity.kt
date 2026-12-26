@@ -73,6 +73,7 @@ import dev.wgx.android.core.AppSplitMode
 import dev.wgx.android.core.CidrRouter
 import dev.wgx.android.core.CustomMode
 import dev.wgx.android.core.RouteMode
+import dev.wgx.android.core.TransportMode
 import dev.wgx.android.vpn.TunnelConnState
 import dev.wgx.android.vpn.WgxPrefs
 import dev.wgx.android.vpn.WgxSettings
@@ -317,9 +318,15 @@ fun WgxScreen() {
                     }
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val portLabel = when (snapshot.activeTransport) {
+                            "tls443" -> "443 / TLS"
+                            "obfs_udp" -> if (snapshot.activePort > 0) "${snapshot.activePort} (混淆)" else "--"
+                            "raw_udp" -> if (snapshot.activePort > 0) "${snapshot.activePort} (原始)" else "--"
+                            else -> if (snapshot.activePort > 0) "${snapshot.activePort} (#${snapshot.activeEpoch})" else "--"
+                        }
                         TelemetryTile(
-                            label = "当前 UDP 端口",
-                            value = if (snapshot.activePort > 0) "${snapshot.activePort} (#${snapshot.activeEpoch})" else "--",
+                            label = "当前传输 / 端口",
+                            value = portLabel,
                             modifier = Modifier.weight(1f),
                         )
                         TelemetryTile(
@@ -343,12 +350,28 @@ fun WgxScreen() {
                 }
             }
 
-            // 3. Split-Tunneling Card
+            // 3. Transport & Split-Tunneling Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(14.dp),
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("抗 DPI 传输模式", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TransportMode.entries.forEach { tr ->
+                            FilterChip(
+                                selected = settings.transportMode == tr,
+                                onClick = {
+                                    WgxPrefs.saveTransportMode(context, tr)
+                                    settings = WgxPrefs.load(context)
+                                    showToast("传输模式已切换为：${tr.label}")
+                                    WgxVpnService.reloadIfActive(context)
+                                },
+                                label = { Text(tr.label) },
+                            )
+                        }
+                    }
+
                     Text("分流模式", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         RouteMode.entries.forEach { mode ->

@@ -77,6 +77,9 @@ wgx/
 ├── third_party/wireguard-windows/  # 精简保留的 WireGuardNT driver / winipcfg / firewall Go 绑定 (MIT)
 ├── pkg/
 │   ├── proto/                      # 统一协议：wgx://v1/ 配对码编解码、X25519+HMAC 会合点鉴权、伪装 HTML 模板
+│   ├── obfs/                       # WGX-OBFS-v1 抗 DPI 混淆编解码、双模 UDP 兼容中继与客户端本地代理
+│   ├── tlsbridge/                  # 复用 :443 HTTPS 的零特征 RFC 6455 WebSocket/TLS 兜底隧道桥接
+│   ├── chainnat/                   # 二跳/多跳级联进程内 L3 状态化 NAT 路由器 (TCP/UDP/ICMP + MSS 钳制)
 │   ├── wgnt/                       # 内嵌微软签名 wireguard_amd64.dll 释放与 WireGuardNT UAPI 封装
 │   ├── route/                      # 分流引擎：CIDR 差集、动态 /32 网关监控、本地 DNS 分流器、混合 SOCKS5/HTTP
 │   └── tlsmanager/                 # 三模式 TLS 管理器：self_signed / imported / acme + GetCertificate 原子热切换
@@ -122,6 +125,10 @@ wgx://v1/<base64url_no_padding(json)>
 | `sni` | string | 否 | `"vpn.example.com"` | 若 `rv` 写 IP 或需要指定 TLS SNI/Host 头时使用 |
 | `pins` | []string | 否 | `["sha256/AbCd...="]` | 服务器叶子证书 SPKI SHA-256 指纹列表（自签模式必填） |
 | `rt` | string | 否 | `"exclude_lan"` | 默认分流模式：`global` / `exclude_lan` / `custom` |
+| `ok` | string | 否 | `"base64(32B)"` | v1.3.0 可选：32 字节 UDP 混淆密钥（老客户端自动忽略此字段并走原始 UDP 兼容访问） |
+| `oj` | int | 否 | `3` | v1.3.0 可选：握手前随机垃圾包数量 `Jc`（`0..16`） |
+| `op` | int | 否 | `64` | v1.3.0 可选：最大随机尾部填充字节数 `MaxPad`（`0..256`） |
+| `tr` | string | 否 | `"auto"` | v1.3.0 可选：默认传输模式 `auto` / `obfs_udp` / `tls443` / `raw_udp` |
 
 > **安全边界**：配对码内含设备私钥 `cpriv` 和 `psk`。服务端管理台支持「隐藏私钥 / 吊销重建」，避免截屏长期留存泄漏风险。
 

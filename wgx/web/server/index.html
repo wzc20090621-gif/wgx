@@ -321,7 +321,48 @@
                 </label>
                 <label class="check-label align-end">
                   <input id="set-gate-enabled" type="checkbox">
-                  开启活跃 Peer 健康门控 (防单端断网误轮换)
+                  开启活跃 Peer 健康门控 (建议窗口 ≥210s，含流量校验防 DPI 假握手死锁)
+                </label>
+              </div>
+
+              <hr class="sep">
+              <h3>抗 DPI 传输与老客户端兼容设置 (v1.3.0)</h3>
+              <div class="row-3">
+                <label class="check-label">
+                  <input id="set-obfs-enabled" type="checkbox" checked>
+                  开启 UDP 流量混淆 (WGX-OBFS-v1)
+                </label>
+                <label class="check-label">
+                  <input id="set-allow-legacy-raw" type="checkbox" checked>
+                  保留无混淆老客户端访问 (同端口双模兼容，推荐)
+                </label>
+                <label class="check-label">
+                  <input id="set-tls-bridge" type="checkbox" checked>
+                  开启 :443 TLS/WebSocket 兜底隧道
+                </label>
+              </div>
+
+              <div class="row-4">
+                <label class="field">
+                  <span>握手前垃圾包数量 (Jc, 0-16)</span>
+                  <input id="set-obfs-junk" type="number" min="0" max="16" value="3">
+                </label>
+                <label class="field">
+                  <span>最大随机填充字节 (MaxPad, 0-256)</span>
+                  <input id="set-obfs-pad" type="number" min="0" max="256" value="64">
+                </label>
+                <label class="field">
+                  <span>配对码默认传输模式</span>
+                  <select id="set-default-transport">
+                    <option value="auto">auto (自动：优先混淆 UDP，断流自动切 TLS 443)</option>
+                    <option value="obfs_udp">obfs_udp (强制混淆 UDP)</option>
+                    <option value="tls443">tls443 (强制 :443 TLS 隧道)</option>
+                    <option value="raw_udp">raw_udp (原始无混淆 UDP)</option>
+                  </select>
+                </label>
+                <label class="check-label align-end">
+                  <input id="set-regen-obfs-key" type="checkbox">
+                  保存时重签混淆密钥
                 </label>
               </div>
 

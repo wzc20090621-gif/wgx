@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +17,7 @@ import (
 
 const (
 	upstreamDefaultTickInterval   = 10 * time.Second
-	upstreamDefaultUnhealthyAfter = 60 * time.Second
+	upstreamDefaultUnhealthyAfter = 180 * time.Second
 	upstreamDefaultStartupGrace   = 20 * time.Second
 	upstreamDefaultRefreshGap     = 5 * time.Minute
 	upstreamDefaultMinReportGap   = 30 * time.Second
@@ -49,6 +50,7 @@ type UpstreamRendezvousTiming struct {
 type upstreamMonitorCallbacks struct {
 	ActivePort      func() uint16
 	HandshakeStatus func() (time.Time, bool)
+	TrafficStats    func() (rxBytes, txBytes uint64)
 	StartedAt       func() time.Time
 	OnNewPort       func(port uint16, epoch int64, source string) error
 	OnEvent         func(res UpstreamLookupResult, err error)
@@ -56,16 +58,25 @@ type upstreamMonitorCallbacks struct {
 }
 
 type upstreamRendezvousClient struct {
-	profile    proto.PairingPayload
-	clientPriv proto.Key
-	serverPub  proto.Key
-	psk        proto.Key
-	sniHost    string
-	timing     UpstreamRendezvousTiming
-	now        func() time.Time
+	profile     proto.PairingPayload
+	clientPriv  proto.Key
+	serverPub   proto.Key
+	psk         proto.Key
+	sniHost     string
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	timing      UpstreamRendezvousTiming
+	now         func() time.Time
 }
 
 func newUpstreamRendezvousClient(profile proto.PairingPayload, timing UpstreamRendezvousTiming) (*upstreamRendezvousClient, error) {
+	return newUpstreamRendezvousClientWithDial(profile, nil, timing)
+}
+
+func newUpstreamRendezvousClientWithDial(
+	profile proto.PairingPayload,
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
+	timing UpstreamRendezvousTiming,
+) (*upstreamRendezvousClient, error) {
 	if err := profile.Validate(); err != nil {
 		return nil, err
 	}
@@ -117,13 +128,14 @@ func newUpstreamRendezvousClient(profile proto.PairingPayload, timing UpstreamRe
 	}
 
 	return &upstreamRendezvousClient{
-		profile:    profile,
-		clientPriv: cPriv,
-		serverPub:  sPub,
-		psk:        psk,
-		sniHost:    sni,
-		timing:     timing,
-		now:        func() time.Time { return time.Now().UTC() },
+		profile:     profile,
+		clientPriv:  cPriv,
+		serverPub:   sPub,
+		psk:         psk,
+		sniHost:     sni,
+		dialContext: dialContext,
+		timing:      timing,
+		now:         func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -161,6 +173,7 @@ func (c *upstreamRendezvousClient) postState(ctx context.Context, state string, 
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig:   tlsmanager.ClientTLSConfig(c.sniHost, c.profile.Pins),
+		DialContext:       c.dialContext,
 	}
 	defer tr.CloseIdleConnections()
 
@@ -214,10 +227,12 @@ func (c *upstreamRendezvousClient) RunMonitor(ctx context.Context, cb upstreamMo
 	defer ticker.Stop()
 
 	var (
-		lastRefresh time.Time
-		lastReport  time.Time
-		nextAttempt time.Time
-		backoff     time.Duration
+		lastRefresh  time.Time
+		lastReport   time.Time
+		nextAttempt  time.Time
+		backoff      time.Duration
+		prevRx       uint64
+		lastRxGrowth time.Time
 	)
 
 	logf := cb.Logf
@@ -235,12 +250,22 @@ func (c *upstreamRendezvousClient) RunMonitor(ctx context.Context, cb upstreamMo
 			lastHS, hasHS := cb.HandshakeStatus()
 			startedAt := cb.StartedAt()
 
-			healthy := false
-			if hasHS {
-				if now.Sub(lastHS) < c.timing.UnhealthyAfter {
-					healthy = true
+			if cb.TrafficStats != nil {
+				rx, _ := cb.TrafficStats()
+				if rx > prevRx {
+					prevRx = rx
+					lastRxGrowth = now
+				} else if rx < prevRx {
+					prevRx = rx
 				}
-			} else if !startedAt.IsZero() && now.Sub(startedAt) < c.timing.StartupGrace {
+			}
+
+			healthy := false
+			if hasHS && now.Sub(lastHS) < c.timing.UnhealthyAfter {
+				healthy = true
+			} else if !lastRxGrowth.IsZero() && now.Sub(lastRxGrowth) < c.timing.UnhealthyAfter {
+				healthy = true
+			} else if !hasHS && !startedAt.IsZero() && now.Sub(startedAt) < c.timing.StartupGrace {
 				healthy = true
 			}
 

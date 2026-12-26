@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -30,11 +31,14 @@ const (
 	defaultBadPortTTLSec      = 86400
 	defaultRotationCooldown   = 300
 	defaultPerPeerCooldown    = 30
-	defaultActiveGateSec      = 60
+	defaultActiveGateSec      = 210
 	defaultRendezvousListen   = ":8443"
 	defaultWebListen          = "127.0.0.1:19090"
 	defaultNetNatName         = "WgxNat"
 	defaultUpstreamMTU        = 1380
+	defaultObfsJunk           = 3
+	defaultObfsPad            = 64
+	currentStateVersion       = 2
 )
 
 // UpstreamConfig stores persisted L3 chained second-hop (二跳级联) settings.
@@ -119,11 +123,18 @@ type ServerState struct {
 	AdminToken           string            `json:"adminToken"`
 	TLS                  TLSState          `json:"tls"`
 	PageTemplate         string            `json:"pageTemplate,omitempty"`
-	DNS                  []string          `json:"dns"`
-	DefaultRouteMode     proto.RouteMode   `json:"defaultRouteMode"`
-	NetNatName           string            `json:"netNatName"`
-	Upstream             UpstreamConfig    `json:"upstream,omitempty"`
-	Peers                []PeerRecord      `json:"peers"`
+	DNS                  []string            `json:"dns"`
+	DefaultRouteMode     proto.RouteMode     `json:"defaultRouteMode"`
+	ObfsEnabled          bool                `json:"obfsEnabled"`
+	ObfsKey              string              `json:"obfsKey,omitempty"`
+	ObfsJunk             int                 `json:"obfsJunk"`
+	ObfsPad              int                 `json:"obfsPad"`
+	AllowLegacyRaw       bool                `json:"allowLegacyRaw"`
+	TLSBridgeEnabled     bool                `json:"tlsBridgeEnabled"`
+	DefaultTransportMode proto.TransportMode `json:"defaultTransportMode,omitempty"`
+	NetNatName           string              `json:"netNatName"`
+	Upstream             UpstreamConfig      `json:"upstream,omitempty"`
+	Peers                []PeerRecord        `json:"peers"`
 }
 
 // Clone returns a deep copy of s so callers can inspect slices and maps without holding locks.
@@ -223,9 +234,13 @@ func newDefaultState() (ServerState, error) {
 	if err != nil {
 		return ServerState{}, err
 	}
+	obfsKey, err := randomBase64(32)
+	if err != nil {
+		return ServerState{}, err
+	}
 
 	st := ServerState{
-		Version:              1,
+		Version:              currentStateVersion,
 		ServerPrivateKey:     priv.Base64(),
 		ServerPublicKey:      pub.Base64(),
 		InterfaceName:        defaultInterfaceName,
@@ -249,9 +264,16 @@ func newDefaultState() (ServerState, error) {
 			Mode:            tlsmanager.ModeSelfSigned,
 			SelfSignedHosts: []string{"127.0.0.1", "localhost"},
 		},
-		DNS:              []string{"1.1.1.1", "8.8.8.8"},
-		DefaultRouteMode: proto.RouteModeExcludeLAN,
-		NetNatName:       defaultNetNatName,
+		DNS:                  []string{"1.1.1.1", "8.8.8.8"},
+		DefaultRouteMode:     proto.RouteModeExcludeLAN,
+		ObfsEnabled:          true,
+		ObfsKey:              obfsKey,
+		ObfsJunk:             defaultObfsJunk,
+		ObfsPad:              defaultObfsPad,
+		AllowLegacyRaw:       true,
+		TLSBridgeEnabled:     true,
+		DefaultTransportMode: proto.TransportModeAuto,
+		NetNatName:           defaultNetNatName,
 		Upstream: UpstreamConfig{
 			Enabled:         false,
 			MTU:             defaultUpstreamMTU,
@@ -263,8 +285,23 @@ func newDefaultState() (ServerState, error) {
 }
 
 func applyStateDefaults(st *ServerState) error {
-	if st.Version == 0 {
-		st.Version = 1
+	migratedV2 := st.Version < currentStateVersion
+	if migratedV2 {
+		st.Version = currentStateVersion
+		// Migrate v1.0-v1.2 states cleanly: enable dual-mode obfuscation + legacy raw compatibility + :443 TLS fallback,
+		// and upgrade the legacy 60s active-peer gate default (< 120s WireGuard rekey) to 210s.
+		st.ObfsEnabled = true
+		st.AllowLegacyRaw = true
+		st.TLSBridgeEnabled = true
+		if st.ObfsJunk == 0 {
+			st.ObfsJunk = defaultObfsJunk
+		}
+		if st.ObfsPad == 0 {
+			st.ObfsPad = defaultObfsPad
+		}
+		if st.ActiveGateSec == 60 {
+			st.ActiveGateSec = defaultActiveGateSec
+		}
 	}
 	if strings.TrimSpace(st.ServerPrivateKey) == "" {
 		priv, err := proto.GeneratePrivateKey()
@@ -357,6 +394,33 @@ func applyStateDefaults(st *ServerState) error {
 	}
 	if !st.DefaultRouteMode.Valid() {
 		st.DefaultRouteMode = proto.RouteModeExcludeLAN
+	}
+	if strings.TrimSpace(st.ObfsKey) == "" {
+		ok, err := randomBase64(32)
+		if err != nil {
+			return err
+		}
+		st.ObfsKey = ok
+	} else {
+		rawKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(st.ObfsKey))
+		if err != nil || len(rawKey) != 32 {
+			ok, gErr := randomBase64(32)
+			if gErr != nil {
+				return gErr
+			}
+			st.ObfsKey = ok
+		} else {
+			st.ObfsKey = base64.StdEncoding.EncodeToString(rawKey)
+		}
+	}
+	if st.ObfsJunk < 0 || st.ObfsJunk > 16 {
+		st.ObfsJunk = defaultObfsJunk
+	}
+	if st.ObfsPad < 0 || st.ObfsPad > 256 {
+		st.ObfsPad = defaultObfsPad
+	}
+	if !st.DefaultTransportMode.Valid() {
+		st.DefaultTransportMode = proto.TransportModeAuto
 	}
 	if strings.TrimSpace(st.NetNatName) == "" {
 		st.NetNatName = defaultNetNatName
@@ -897,6 +961,12 @@ func (s *StateStore) BuildPairingPayload(peerID string, activePins []string, opt
 		SNI:              strings.TrimSpace(st.RendezvousSNI),
 		Pins:             pins,
 		RouteMode:        routeMode,
+		TransportMode:    st.DefaultTransportMode,
+	}
+	if st.ObfsEnabled && strings.TrimSpace(st.ObfsKey) != "" {
+		payload.ObfsKey = st.ObfsKey
+		payload.ObfsJunk = st.ObfsJunk
+		payload.ObfsPad = st.ObfsPad
 	}
 	if err := payload.Validate(); err != nil {
 		return proto.PairingPayload{}, err
@@ -944,4 +1014,12 @@ func randomHex(numBytes int) (string, error) {
 		return "", fmt.Errorf("generate random bytes: %w", err)
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func randomBase64(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate random bytes: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf), nil
 }

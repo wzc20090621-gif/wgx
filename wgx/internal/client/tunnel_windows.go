@@ -109,6 +109,9 @@ func (w *WindowsClientTunnel) StartPhase1(params Phase1Params) error {
 	if snap := watcher.Snapshot(); snap.Found && snap.MTU > 656 {
 		targetMTU = snap.MTU - 80
 	}
+	if params.MTU > 0 && params.MTU < targetMTU {
+		targetMTU = params.MTU
+	}
 	ipif.NLMTU = targetMTU
 	if err := ipif.Set(); err != nil {
 		return fmt.Errorf("configure adapter IPInterface: %w", err)

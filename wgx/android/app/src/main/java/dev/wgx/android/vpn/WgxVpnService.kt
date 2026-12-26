@@ -26,14 +26,19 @@ import dev.wgx.android.R
 import dev.wgx.android.core.AppSplitMode
 import dev.wgx.android.core.Base64Codec
 import dev.wgx.android.core.CidrRouter
+import dev.wgx.android.core.ObfsCodec
 import dev.wgx.android.core.PairingPayload
 import dev.wgx.android.core.PinnedHttpsClient
 import dev.wgx.android.core.RendezvousAuth
 import dev.wgx.android.core.RouteMode
+import dev.wgx.android.core.Tls443TunnelProxy
+import dev.wgx.android.core.TransportMode
+import dev.wgx.android.core.UdpObfsProxy
 import dev.wgx.android.ui.MainActivity
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
+import java.net.URI
 
 class WgxVpnService : VpnService() {
     companion object {
@@ -47,7 +52,8 @@ class WgxVpnService : VpnService() {
 
         private const val TICK_MS = 10_000L
         private const val STARTUP_GRACE_MS = 20_000L
-        private const val UNHEALTHY_MS = 60_000L
+        private const val UNHEALTHY_MS = 180_000L
+        private const val DPI_BLACKHOLE_MS = 30_000L
         private const val REFRESH_GAP_MS = 300_000L
         private const val MIN_REPORT_GAP_MS = 30_000L
         private const val BASE_BACKOFF_MS = 30_000L
@@ -90,6 +96,18 @@ class WgxVpnService : VpnService() {
 
     @Volatile
     private var activeEndpointIp: String = ""
+
+    @Volatile
+    private var activeRvIp: String = ""
+
+    @Volatile
+    private var activeTransport: String = ""
+
+    @Volatile
+    private var udpObfsProxy: UdpObfsProxy? = null
+
+    @Volatile
+    private var tls443Proxy: Tls443TunnelProxy? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -143,6 +161,7 @@ class WgxVpnService : VpnService() {
         WgxState.update {
             it.copy(
                 connState = TunnelConnState.DISCONNECTED,
+                activeTransport = "",
                 errorMessage = "",
                 lastHandshakeEpochSec = 0L,
                 rxBytes = 0L,
@@ -185,13 +204,17 @@ class WgxVpnService : VpnService() {
             stopSelf()
             return
         }
+        val resolvedRvIp = runCatching {
+            val rvHost = URI(profile.rendezvousUrl).host.orEmpty()
+            if (rvHost.isNotBlank() && rvHost != profile.endpoint) resolveEndpointIpv4(rvHost) else resolvedEpIp
+        }.getOrDefault(resolvedEpIp)
 
         var activePort = if (settings.lastPort in 1..65535) settings.lastPort else profile.port
         var activeEpoch = settings.lastEpoch
         var prefetched = false
 
         try {
-            val outcome = performRendezvousPost(profile, resolvedEpIp, state = "", timeoutMs = 4_000, useProtect = false)
+            val outcome = performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 4_000, useProtect = false)
             val parsed = RendezvousAuth.parsePage(outcome.body)
             if (parsed.port > 0) {
                 activePort = parsed.port
@@ -296,7 +319,60 @@ class WgxVpnService : VpnService() {
             return
         }
 
-        // Step 3: Start wireguard-go via JNI wgTurnOn and protect UDP sockets.
+        // Step 3: Choose transport (obfs_udp / tls443 / raw_udp) and start local proxy if needed.
+        var chosenTransport = when (settings.transportMode) {
+            TransportMode.RAW_UDP -> "raw_udp"
+            TransportMode.TLS443 -> "tls443"
+            TransportMode.OBFS_UDP -> if (profile.obfsKey.isNotBlank()) "obfs_udp" else "raw_udp"
+            TransportMode.AUTO -> if (profile.obfsKey.isNotBlank()) "obfs_udp" else "raw_udp"
+        }
+
+        var wgEpIp = resolvedEpIp
+        var wgEpPort = activePort
+
+        if (chosenTransport == "obfs_udp") {
+            try {
+                val junk = if (profile.obfsJunk > 0) profile.obfsJunk else ObfsCodec.DEFAULT_JUNK_COUNT
+                val pad = if (profile.obfsPad > 0) profile.obfsPad else ObfsCodec.DEFAULT_MAX_PAD
+                val codec = ObfsCodec.fromBase64(profile.obfsKey, junk, pad)
+                val px = UdpObfsProxy(
+                    codec = codec,
+                    remoteIp = resolvedEpIp,
+                    remotePort = activePort,
+                    socketProtector = { sock -> protect(sock) },
+                )
+                udpObfsProxy = px
+                wgEpIp = "127.0.0.1"
+                wgEpPort = px.localPort
+                WgxState.log("I", "UDP 混淆代理已就绪 127.0.0.1:${px.localPort} -> $resolvedEpIp:$activePort (Jc=$junk, pad=$pad)")
+            } catch (e: Exception) {
+                WgxState.log("W", "启动 UDP 混淆代理失败 (${e.message})，回退到原始 UDP")
+                chosenTransport = "raw_udp"
+            }
+        } else if (chosenTransport == "tls443") {
+            try {
+                val br = Tls443TunnelProxy(
+                    profile = profile,
+                    connectIp = resolvedRvIp,
+                    socketProtector = { sock -> protect(sock) },
+                    onLog = { lvl, msg -> WgxState.log(lvl, msg) },
+                )
+                br.waitConnected(4_000)
+                tls443Proxy = br
+                wgEpIp = "127.0.0.1"
+                wgEpPort = br.localPort
+                WgxState.log("I", "TLS-443 隧道已就绪 127.0.0.1:${br.localPort} -> $resolvedRvIp (connected=${br.isConnected})")
+            } catch (e: Exception) {
+                val msg = "启动 TLS-443 隧道失败: ${e.message}"
+                WgxState.log("E", msg)
+                WgxState.update { it.copy(connState = TunnelConnState.ERROR, errorMessage = msg) }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+        }
+
+        // Start wireguard-go via JNI wgTurnOn and protect UDP sockets.
         val privHex = RendezvousAuth.bytesToHex(Base64Codec.decodeStd(profile.clientPrivateKey))
         val pubHex = RendezvousAuth.bytesToHex(Base64Codec.decodeStd(profile.serverPublicKey))
         val pskHex = if (profile.presharedKey.isNotBlank()) {
@@ -304,7 +380,7 @@ class WgxVpnService : VpnService() {
         } else {
             ""
         }
-        val uapiConfig = buildFullUapiConfig(privHex, pubHex, pskHex, resolvedEpIp, activePort)
+        val uapiConfig = buildFullUapiConfig(privHex, pubHex, pskHex, wgEpIp, wgEpPort)
 
         val handle = try {
             tunFd.use { pfd ->
@@ -314,6 +390,7 @@ class WgxVpnService : VpnService() {
             -1
         }
         if (handle < 0) {
+            teardownProxies()
             val msg = "libwg-go 启动失败 (code=$handle)"
             WgxState.log("E", msg)
             WgxState.update { it.copy(connState = TunnelConnState.ERROR, errorMessage = msg) }
@@ -326,6 +403,8 @@ class WgxVpnService : VpnService() {
         currentPort = activePort
         activeServerPubHex = pubHex
         activeEndpointIp = resolvedEpIp
+        activeRvIp = resolvedRvIp
+        activeTransport = chosenTransport
 
         val sock4 = GoBackend.wgGetSocketV4(handle)
         val sock6 = GoBackend.wgGetSocketV6(handle)
@@ -339,20 +418,27 @@ class WgxVpnService : VpnService() {
                 connState = TunnelConnState.CONNECTED,
                 activePort = activePort,
                 activeEpoch = activeEpoch,
+                activeTransport = chosenTransport,
                 routeCount = allowedPrefixes.size,
                 errorMessage = "",
             )
         }
-        startForegroundCompat("已连接 $resolvedEpIp:$activePort (${settings.routeMode.label})")
-        WgxState.log("I", "隧道已上线 -> $resolvedEpIp:$activePort, 路由 ${allowedPrefixes.size} 条 (${settings.routeMode.wireValue})")
+        val trDisplay = when (chosenTransport) {
+            "obfs_udp" -> "混淆 UDP $resolvedEpIp:$activePort"
+            "tls443" -> "TLS-443 隧道 ($resolvedRvIp)"
+            else -> "原始 UDP $resolvedEpIp:$activePort"
+        }
+        startForegroundCompat("已连接 $trDisplay (${settings.routeMode.label})")
+        WgxState.log("I", "隧道已上线 -> $trDisplay, 路由 ${allowedPrefixes.size} 条 (${settings.routeMode.wireValue})")
 
-        // Step 4: Self-healing monitor loop (10s ticks, read-first -> report-down -> wgSetConfig hot-swap).
-        monitorLoop(profile, resolvedEpIp, handle, prefetched)
+        // Step 4: Self-healing monitor loop (10s ticks, 180s healthy window, DPI blackhole -> TLS-443 auto-fallback).
+        monitorLoop(profile, settings.transportMode, resolvedRvIp, handle, prefetched)
     }
 
     private suspend fun monitorLoop(
         profile: PairingPayload,
-        resolvedEpIp: String,
+        transportMode: TransportMode,
+        resolvedRvIp: String,
         handle: Int,
         initialPrefetched: Boolean,
     ) {
@@ -361,6 +447,12 @@ class WgxVpnService : VpnService() {
         var lastReport = 0L
         var nextAttempt = 0L
         var backoff = 0L
+        var prevRx = 0L
+        var prevTx = 0L
+        var lastRxGrowthAt = 0L
+        var txOnlySince = 0L
+        var trafficInit = false
+        var unhealthyCount = 0
 
         while (scope.isActive && tunnelHandle == handle) {
             try {
@@ -378,19 +470,49 @@ class WgxVpnService : VpnService() {
 
                 val now = System.currentTimeMillis()
                 val hsMs = stats.lastHandshakeSec * 1000L
-                val healthy = if (hsMs > 0L) {
-                    (now - hsMs) < UNHEALTHY_MS
+
+                var dpiBlackhole = false
+                if (!trafficInit) {
+                    prevRx = stats.rxBytes
+                    prevTx = stats.txBytes
+                    trafficInit = true
+                    if (stats.rxBytes > 0L) lastRxGrowthAt = now
                 } else {
-                    (now - startedAt) < STARTUP_GRACE_MS
+                    if (stats.rxBytes > prevRx) {
+                        lastRxGrowthAt = now
+                        txOnlySince = 0L
+                    } else if (stats.txBytes > prevTx) {
+                        if (txOnlySince == 0L) {
+                            txOnlySince = now
+                        } else if (hsMs > 0L && (now - txOnlySince) >= DPI_BLACKHOLE_MS) {
+                            dpiBlackhole = true
+                        }
+                    }
+                    if (stats.rxBytes < prevRx || stats.txBytes < prevTx) {
+                        txOnlySince = 0L
+                    }
+                    prevRx = stats.rxBytes
+                    prevTx = stats.txBytes
+                }
+
+                val healthy = if (dpiBlackhole) {
+                    false
+                } else if (hsMs > 0L && (now - hsMs) < UNHEALTHY_MS) {
+                    true
+                } else if (lastRxGrowthAt > 0L && (now - lastRxGrowthAt) < UNHEALTHY_MS) {
+                    true
+                } else {
+                    hsMs == 0L && (now - startedAt) < STARTUP_GRACE_MS
                 }
 
                 if (healthy) {
                     backoff = 0L
                     nextAttempt = 0L
+                    unhealthyCount = 0
                     if (lastRefresh == 0L || (now - lastRefresh) >= REFRESH_GAP_MS) {
                         lastRefresh = now
                         runCatching {
-                            performRendezvousPost(profile, resolvedEpIp, state = "", timeoutMs = 5_000, useProtect = true)
+                            performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 5_000, useProtect = true)
                         }.onSuccess { outcome ->
                             val parsed = RendezvousAuth.parsePage(outcome.body)
                             WgxState.update {
@@ -407,6 +529,18 @@ class WgxVpnService : VpnService() {
                     continue
                 }
 
+                unhealthyCount++
+                if (dpiBlackhole && transportMode == TransportMode.AUTO && activeTransport != "tls443") {
+                    WgxState.log("W", "检测到握手后 UDP 断流（疑似 DPI 黑洞），尝试自动切至 TLS-443 兜底隧道")
+                    if (trySwitchToTls443(handle, profile, resolvedRvIp)) {
+                        backoff = 0L
+                        nextAttempt = 0L
+                        txOnlySince = 0L
+                        unhealthyCount = 0
+                        continue
+                    }
+                }
+
                 if (nextAttempt > 0L && now < nextAttempt) {
                     continue
                 }
@@ -414,7 +548,7 @@ class WgxVpnService : VpnService() {
                 // Read-first before reporting down.
                 var rotatedByRead = false
                 runCatching {
-                    performRendezvousPost(profile, resolvedEpIp, state = "", timeoutMs = 5_000, useProtect = true)
+                    performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 5_000, useProtect = true)
                 }.onSuccess { outcome ->
                     val parsed = RendezvousAuth.parsePage(outcome.body)
                     WgxState.update {
@@ -427,6 +561,7 @@ class WgxVpnService : VpnService() {
                         applyHotPortUpdate(handle, parsed.port, parsed.epoch, "read-check")
                         backoff = 0L
                         nextAttempt = 0L
+                        txOnlySince = 0L
                         rotatedByRead = true
                     }
                 }
@@ -438,7 +573,7 @@ class WgxVpnService : VpnService() {
                 lastReport = now
 
                 try {
-                    val downOutcome = performRendezvousPost(profile, resolvedEpIp, state = "down", timeoutMs = 8_000, useProtect = true)
+                    val downOutcome = performRendezvousPost(profile, resolvedRvIp, state = "down", timeoutMs = 8_000, useProtect = true)
                     val parsed = RendezvousAuth.parsePage(downOutcome.body)
                     WgxState.update {
                         it.copy(
@@ -450,7 +585,18 @@ class WgxVpnService : VpnService() {
                         applyHotPortUpdate(handle, parsed.port, parsed.epoch, "report-down")
                         backoff = 0L
                         nextAttempt = 0L
+                        txOnlySince = 0L
                     } else {
+                        if (unhealthyCount >= 2 && transportMode == TransportMode.AUTO && activeTransport != "tls443") {
+                            WgxState.log("W", "UDP 换口未恢复，尝试自动切至 TLS-443 兜底隧道")
+                            if (trySwitchToTls443(handle, profile, resolvedRvIp)) {
+                                backoff = 0L
+                                nextAttempt = 0L
+                                txOnlySince = 0L
+                                unhealthyCount = 0
+                                continue
+                            }
+                        }
                         backoff = if (backoff == 0L) BASE_BACKOFF_MS else minOf(backoff * 2L, MAX_BACKOFF_MS)
                         val delayMs = maxOf(backoff, parsed.retrySeconds * 1000L).coerceAtMost(MAX_BACKOFF_MS)
                         nextAttempt = now + delayMs
@@ -470,21 +616,72 @@ class WgxVpnService : VpnService() {
         }
     }
 
+    private fun trySwitchToTls443(handle: Int, profile: PairingPayload, resolvedRvIp: String): Boolean {
+        if (handle < 0 || activeTransport == "tls443") return false
+        return try {
+            val br = Tls443TunnelProxy(
+                profile = profile,
+                connectIp = resolvedRvIp,
+                socketProtector = { sock -> protect(sock) },
+                onLog = { lvl, msg -> WgxState.log(lvl, msg) },
+            )
+            if (!br.waitConnected(5_000)) {
+                br.close()
+                WgxState.log("W", "自动切换 TLS-443 超时（服务端可能未开启 TLS-443）")
+                return false
+            }
+            val uapi = "public_key=$activeServerPubHex\nupdate_only=true\nendpoint=127.0.0.1:${br.localPort}\n"
+            val rc = GoBackend.wgSetConfig(handle, uapi)
+            if (rc != 0) {
+                br.close()
+                WgxState.log("E", "切换 TLS-443 时 wgSetConfig 失败 (rc=$rc)")
+                return false
+            }
+            val oldObfs = udpObfsProxy
+            udpObfsProxy = null
+            tls443Proxy?.close()
+            tls443Proxy = br
+            activeTransport = "tls443"
+            oldObfs?.close()
+            pulseHandshake(handle, activeServerPubHex)
+            WgxState.update { it.copy(activeTransport = "tls443") }
+            startForegroundCompat("已切换 TLS-443 兜底 ($resolvedRvIp)")
+            WgxState.log("I", "已自动无缝切换至 TLS-443 兜底隧道")
+            true
+        } catch (e: Exception) {
+            WgxState.log("W", "切换 TLS-443 失败: ${e.message}")
+            false
+        }
+    }
+
     private fun applyHotPortUpdate(handle: Int, newPort: Int, epoch: Long, source: String) {
         if (handle < 0 || newPort !in 1..65535) return
         val oldPort = currentPort
-        val uapi = "public_key=$activeServerPubHex\nupdate_only=true\nendpoint=$activeEndpointIp:$newPort\n"
-        val rc = GoBackend.wgSetConfig(handle, uapi)
-        if (rc != 0) {
-            WgxState.log("E", "wgSetConfig 热切换端口失败 (rc=$rc)")
-            return
+        when (activeTransport) {
+            "tls443" -> {
+                // Active TLS-443 tunnel does not depend on UDP port; just update stored port/epoch.
+            }
+            "obfs_udp" -> {
+                udpObfsProxy?.updateRemote(activeEndpointIp, newPort)
+                pulseHandshake(handle, activeServerPubHex)
+            }
+            else -> {
+                val uapi = "public_key=$activeServerPubHex\nupdate_only=true\nendpoint=$activeEndpointIp:$newPort\n"
+                val rc = GoBackend.wgSetConfig(handle, uapi)
+                if (rc != 0) {
+                    WgxState.log("E", "wgSetConfig 热切换端口失败 (rc=$rc)")
+                    return
+                }
+                pulseHandshake(handle, activeServerPubHex)
+            }
         }
-        pulseHandshake(handle, activeServerPubHex)
         currentPort = newPort
         WgxPrefs.saveLastEndpoint(this, newPort, epoch)
         WgxState.update { it.copy(activePort = newPort, activeEpoch = epoch) }
-        startForegroundCompat("已连接 $activeEndpointIp:$newPort")
-        WgxState.log("I", "热切换 Endpoint UDP $oldPort -> $newPort (epoch=$epoch, $source)")
+        if (activeTransport != "tls443") {
+            startForegroundCompat("已连接 $activeEndpointIp:$newPort")
+        }
+        WgxState.log("I", "热切换 Endpoint UDP $oldPort -> $newPort (epoch=$epoch, $source, mode=$activeTransport)")
     }
 
     private fun performRendezvousPost(
@@ -512,9 +709,20 @@ class WgxVpnService : VpnService() {
         val h = tunnelHandle
         tunnelHandle = -1
         currentPort = 0
+        activeTransport = ""
         if (h >= 0) {
             runCatching { GoBackend.wgTurnOff(h) }
         }
+        teardownProxies()
+    }
+
+    private fun teardownProxies() {
+        val obfs = udpObfsProxy
+        val tls = tls443Proxy
+        udpObfsProxy = null
+        tls443Proxy = null
+        runCatching { obfs?.close() }
+        runCatching { tls?.close() }
     }
 
     private fun applyPerAppRouting(builder: Builder, settings: WgxSettings) {

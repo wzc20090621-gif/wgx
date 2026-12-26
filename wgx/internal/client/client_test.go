@@ -419,3 +419,62 @@ func TestClientWebAPIAutoLoginCSRFAndDiagnosticsRedaction(t *testing.T) {
 		t.Fatalf("expected EmergencyResetRoutes count >= 1, got %d", resets)
 	}
 }
+
+func TestDPIBlackholeTriggersAutoFallbackToTLS443(t *testing.T) {
+	_, uri, _ := startTestServerAndPairing(t, "win-dpi-fallback")
+
+	mockTunnel := NewMemoryClientTunnel()
+	ctrl, err := NewController(ControllerOptions{
+		DataDir:                    t.TempDir(),
+		NoTunnel:                   true,
+		TunnelFactory:              func() ClientTunnelBackend { return mockTunnel },
+		SafeConnectTimeoutOverride: 2 * time.Second,
+		RendezvousTiming: RendezvousTiming{
+			TickInterval:       60 * time.Millisecond,
+			UnhealthyAfter:     180 * time.Second, // Healthy handshake window > 120s rekey
+			StartupGrace:       100 * time.Millisecond,
+			RefreshGap:         10 * time.Second,
+			MinReportGap:       100 * time.Millisecond,
+			BaseBackoff:        100 * time.Millisecond,
+			MaxBackoff:         500 * time.Millisecond,
+			DPIBlackholeWindow: 120 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	if _, err := ctrl.ImportURI(uri); err != nil {
+		t.Fatalf("ImportURI: %v", err)
+	}
+
+	// Simulate initial WireGuard handshake succeeding (180B RX, 148B TX), then DPI blackholing UDP:
+	// TX keeps growing while RX stays frozen at 180B despite fresh handshake!
+	go func() {
+		for {
+			phase1, _, _, _, _, _ := mockTunnel.SnapshotState()
+			if phase1 {
+				mockTunnel.SimulateHandshake(time.Now().UTC(), 180, 148)
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		for i := 1; i <= 15; i++ {
+			time.Sleep(45 * time.Millisecond)
+			mockTunnel.SimulateHandshake(time.Now().UTC(), 180, uint64(148+i*500))
+		}
+	}()
+
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer ctrl.Disconnect()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctrl.Status().ActiveTransport == "tls443" {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("expected auto-fallback to tls443 on post-handshake DPI blackhole, got ActiveTransport=%q", ctrl.Status().ActiveTransport)
+}
