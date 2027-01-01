@@ -135,7 +135,7 @@ class Tls443TunnelProxy(
 
                 s.soTimeout = READ_TIMEOUT_MS
                 while (!closed.get()) {
-                    val payload = readNextBinaryFrame(dis, out) ?: break
+                    val payload = readNextBinaryFrame(s, dis, out) ?: break
                     if (payload.size < 32) continue
                     val dst = wgPeerAddr ?: continue
                     localSock.send(DatagramPacket(payload, payload.size, dst))
@@ -300,9 +300,11 @@ class Tls443TunnelProxy(
         }
     }
 
-    private fun readNextBinaryFrame(dis: DataInputStream, out: OutputStream): ByteArray? {
+    private fun readNextBinaryFrame(sock: Socket, dis: DataInputStream, out: OutputStream): ByteArray? {
         var fragBuf: ByteArrayOutputStream? = null
         while (true) {
+            // Refresh socket read timeout before each frame (including Ping/Pong) so idle keepalives never drop.
+            runCatching { sock.soTimeout = READ_TIMEOUT_MS }
             val b0 = dis.readUnsignedByte()
             val b1 = dis.readUnsignedByte()
             val fin = (b0 and 0x80) != 0

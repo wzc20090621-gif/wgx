@@ -824,9 +824,15 @@ func (c *Controller) promoteToPhase2Locked() error {
 }
 
 func (c *Controller) waitForFreshHandshake(ctx context.Context, tunnel ClientTunnelBackend, attemptStart time.Time, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	deadline := start.Add(timeout)
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+
+	c.mu.RLock()
+	sPub := c.serverPub
+	c.mu.RUnlock()
+	repulsed := false
 
 	for {
 		if dev, err := tunnel.Status(); err == nil && len(dev.Peers) > 0 {
@@ -840,6 +846,10 @@ func (c *Controller) waitForFreshHandshake(ctx context.Context, tunnel ClientTun
 				c.mu.Unlock()
 				return true
 			}
+		}
+		if !repulsed && time.Since(start) >= 800*time.Millisecond {
+			repulsed = true
+			_ = tunnel.PulseHandshake(sPub, 25)
 		}
 		if time.Now().After(deadline) {
 			return false
@@ -916,6 +926,11 @@ func (c *Controller) startSessionLoops(sessionCtx context.Context, rvClient *Ren
 			},
 			OnDPIBlackhole: func(reason string) bool {
 				return c.tryAutoFallbackToTLS443(sessionCtx, tunnel, reason)
+			},
+			IsTLS443Active: func() bool {
+				c.mu.RLock()
+				defer c.mu.RUnlock()
+				return c.activeTransport == "tls443"
 			},
 			OnEvent: func(res LookupResult, err error) {
 				c.recordLookup(res, err)
@@ -1202,12 +1217,23 @@ func resolveServerBypassIPs(ctx context.Context, profile *proto.PairingPayload) 
 	bypass = []netip.Addr{epIP}
 
 	if parsed, uErr := url.Parse(profile.RendezvousURL); uErr == nil {
-		if rvHost := parsed.Hostname(); rvHost != "" {
-			if resolvedRV, rErr := resolveHostIPv4(ctx, rvHost); rErr == nil {
-				rvIP = resolvedRV
-				if !seen[resolvedRV] {
-					seen[resolvedRV] = true
-					bypass = append(bypass, resolvedRV)
+		if rvHost := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "]"), "["); rvHost != "" {
+			// If RendezvousURL specifies an explicit IPv4 literal (e.g., separate host), bypass & dial it directly.
+			// If RendezvousURL uses a domain while Endpoint is already an IPv4 address (standard WGX setup where
+			// domain is used for TLS SNI / ACME cert), reuse epIP immediately with ZERO blocking DNS lookup!
+			if addr, parseErr := netip.ParseAddr(rvHost); parseErr == nil && addr.Unmap().Is4() {
+				rvIP = addr.Unmap()
+				if !seen[rvIP] {
+					seen[rvIP] = true
+					bypass = append(bypass, rvIP)
+				}
+			} else if _, epIsIP := netip.ParseAddr(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(profile.Endpoint), "]"), "[")); epIsIP != nil && !strings.EqualFold(rvHost, profile.Endpoint) {
+				if resolvedRV, rErr := resolveHostIPv4(ctx, rvHost); rErr == nil {
+					rvIP = resolvedRV
+					if !seen[resolvedRV] {
+						seen[resolvedRV] = true
+						bypass = append(bypass, resolvedRV)
+					}
 				}
 			}
 		}

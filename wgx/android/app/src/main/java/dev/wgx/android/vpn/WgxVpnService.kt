@@ -204,47 +204,63 @@ class WgxVpnService : VpnService() {
             stopSelf()
             return
         }
+        // Zero-DNS-hang rule: if RendezvousURL uses a domain (TLS SNI / ACME cert) while Endpoint is already
+        // an IPv4 address (or resolved to resolvedEpIp), connect :443 directly to resolvedEpIp!
+        // Only resolve rvHost when rvHost itself is a distinct IPv4 literal or endpoint wasn't an IPv4 literal.
+        val epIsIpLiteral = isIpv4Literal(profile.endpoint.trim())
         val resolvedRvIp = runCatching {
-            val rvHost = URI(profile.rendezvousUrl).host.orEmpty()
-            if (rvHost.isNotBlank() && rvHost != profile.endpoint) resolveEndpointIpv4(rvHost) else resolvedEpIp
+            val rvHost = URI(profile.rendezvousUrl).host.orEmpty().trim()
+            when {
+                rvHost.isEmpty() -> resolvedEpIp
+                isIpv4Literal(rvHost) -> rvHost
+                epIsIpLiteral -> resolvedEpIp
+                rvHost != profile.endpoint.trim() -> resolveEndpointIpv4(rvHost)
+                else -> resolvedEpIp
+            }
         }.getOrDefault(resolvedEpIp)
 
+        // Hot-start instant connect: if we already have a cached lastPort, launch the WireGuard tunnel
+        // IMMEDIATELY (0ms pre-flight wait!) and align via :443 in the background (hot-swapping if rotated).
+        // Only run blocking pre-flight lookup when no cached port exists yet.
         var activePort = if (settings.lastPort in 1..65535) settings.lastPort else profile.port
         var activeEpoch = settings.lastEpoch
         var prefetched = false
+        val hasCachedPort = settings.lastPort in 1..65535
 
-        try {
-            val outcome = performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 4_000, useProtect = false)
-            val parsed = RendezvousAuth.parsePage(outcome.body)
-            if (parsed.port > 0) {
-                activePort = parsed.port
-                activeEpoch = parsed.epoch
-                prefetched = true
-                WgxPrefs.saveLastEndpoint(this, activePort, activeEpoch)
+        if (!hasCachedPort) {
+            try {
+                val outcome = performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 3_000, useProtect = false)
+                val parsed = RendezvousAuth.parsePage(outcome.body)
+                if (parsed.port > 0) {
+                    activePort = parsed.port
+                    activeEpoch = parsed.epoch
+                    prefetched = true
+                    WgxPrefs.saveLastEndpoint(this, activePort, activeEpoch)
+                    WgxState.update {
+                        it.copy(
+                            lastLookupLatencyMs = outcome.latencyMs,
+                            lastLookupStatus = "ok (preflight)",
+                        )
+                    }
+                    WgxState.log("I", "启动前对齐端口 -> $activePort (epoch=$activeEpoch, ${outcome.latencyMs} ms)")
+                } else {
+                    WgxState.update {
+                        it.copy(
+                            lastLookupLatencyMs = outcome.latencyMs,
+                            lastLookupStatus = "empty_node",
+                        )
+                    }
+                    WgxState.log("W", "启动前取号返回空节点，沿用端口 $activePort")
+                }
+            } catch (e: Exception) {
                 WgxState.update {
                     it.copy(
-                        lastLookupLatencyMs = outcome.latencyMs,
-                        lastLookupStatus = "ok (preflight)",
+                        lastLookupLatencyMs = -1L,
+                        lastLookupStatus = e.message ?: "preflight failed",
                     )
                 }
-                WgxState.log("I", "启动前对齐端口 -> $activePort (epoch=$activeEpoch, ${outcome.latencyMs} ms)")
-            } else {
-                WgxState.update {
-                    it.copy(
-                        lastLookupLatencyMs = outcome.latencyMs,
-                        lastLookupStatus = "empty_node",
-                    )
-                }
-                WgxState.log("W", "启动前取号返回空节点，沿用端口 $activePort")
+                WgxState.log("W", "启动前取号失败 (${e.message})，沿用缓存端口 $activePort")
             }
-        } catch (e: Exception) {
-            WgxState.update {
-                it.copy(
-                    lastLookupLatencyMs = -1L,
-                    lastLookupStatus = e.message ?: "preflight failed",
-                )
-            }
-            WgxState.log("W", "启动前取号失败 (${e.message})，沿用缓存端口 $activePort")
         }
 
         // Step 2: Compute CIDR split routes and configure Android VpnService.Builder.
@@ -431,8 +447,52 @@ class WgxVpnService : VpnService() {
         startForegroundCompat("已连接 $trDisplay (${settings.routeMode.label})")
         WgxState.log("I", "隧道已上线 -> $trDisplay, 路由 ${allowedPrefixes.size} 条 (${settings.routeMode.wireValue})")
 
+        // Background non-blocking :443 port alignment when hot-started with cached port.
+        if (!prefetched && chosenTransport != "tls443") {
+            scope.launch {
+                runCatching {
+                    performRendezvousPost(profile, resolvedRvIp, state = "", timeoutMs = 4_000, useProtect = true)
+                }.onSuccess { outcome ->
+                    val parsed = RendezvousAuth.parsePage(outcome.body)
+                    WgxState.update {
+                        it.copy(
+                            lastLookupLatencyMs = outcome.latencyMs,
+                            lastLookupStatus = if (parsed.port > 0) "ok (async)" else "empty",
+                        )
+                    }
+                    if (tunnelHandle == handle && parsed.port > 0 && parsed.port != currentPort) {
+                        applyHotPortUpdate(handle, parsed.port, parsed.epoch, "async-preflight")
+                    }
+                }
+            }
+        }
+
+        // Fast first-5s telemetry refresh (every 250ms) + 800ms quick handshake retry so UI shows
+        // real handshake immediately instead of waiting 10s for the first monitorLoop tick.
+        scope.launch {
+            var repulsed = false
+            val fastStart = System.currentTimeMillis()
+            while (scope.isActive && tunnelHandle == handle && System.currentTimeMillis() - fastStart < 5_000L) {
+                delay(250L)
+                if (tunnelHandle != handle) break
+                val st = readPeerStats(handle)
+                WgxState.update {
+                    it.copy(
+                        lastHandshakeEpochSec = st.lastHandshakeSec,
+                        rxBytes = st.rxBytes,
+                        txBytes = st.txBytes,
+                    )
+                }
+                if (st.lastHandshakeSec > 0L) break
+                if (!repulsed && System.currentTimeMillis() - fastStart >= 800L) {
+                    repulsed = true
+                    pulseHandshake(handle, pubHex)
+                }
+            }
+        }
+
         // Step 4: Self-healing monitor loop (10s ticks, 180s healthy window, DPI blackhole -> TLS-443 auto-fallback).
-        monitorLoop(profile, settings.transportMode, resolvedRvIp, handle, prefetched)
+        monitorLoop(profile, settings.transportMode, resolvedRvIp, handle, initialPrefetched = true)
     }
 
     private suspend fun monitorLoop(
@@ -539,6 +599,15 @@ class WgxVpnService : VpnService() {
                         unhealthyCount = 0
                         continue
                     }
+                }
+
+                if (activeTransport == "tls443") {
+                    // While running on :443 TLS tunnel, never send state=down to rotate the server's UDP port.
+                    // Simply re-pulse WireGuard handshake over the active TLS bridge if idle/stale.
+                    if (tls443Proxy?.isConnected == true) {
+                        pulseHandshake(handle, activeServerPubHex)
+                    }
+                    continue
                 }
 
                 if (nextAttempt > 0L && now < nextAttempt) {
@@ -799,6 +868,12 @@ class WgxVpnService : VpnService() {
             }
         }
         return PeerStats(lastHandshakeSec = hs, rxBytes = rx, txBytes = tx)
+    }
+
+    private fun isIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 
     private fun resolveEndpointIpv4(host: String): String {

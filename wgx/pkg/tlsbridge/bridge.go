@@ -236,10 +236,9 @@ func (b *ServerBridge) ServeAuthenticatedUpgrade(w http.ResponseWriter, r *http.
 		}
 	}()
 
-	// WebSocket client -> UDP (WireGuardNT)
+	// WebSocket client -> UDP (WireGuardNT). Refresh readTimeout on every frame (including Ping/Pong).
 	for {
-		_ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout))
-		pkt, rErr := ws.ReadBinary()
+		pkt, rErr := ws.ReadBinaryWithTimeout(wsReadTimeout)
 		if rErr != nil {
 			break
 		}
@@ -491,8 +490,7 @@ func (c *ClientBridge) sessionLoop(ctx context.Context) {
 		}(ws)
 
 		for {
-			_ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout))
-			pkt, rErr := ws.ReadBinary()
+			pkt, rErr := ws.ReadBinaryWithTimeout(wsReadTimeout)
 			if rErr != nil {
 				break
 			}

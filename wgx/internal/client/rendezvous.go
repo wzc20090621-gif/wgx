@@ -58,6 +58,9 @@ type MonitorCallbacks struct {
 	// OnDPIBlackhole is invoked when UDP appears blocked or blackholed after handshake.
 	// Returning true signals the transport switched (e.g. to :443 TLS fallback) and resets backoff.
 	OnDPIBlackhole  func(reason string) bool
+	// IsTLS443Active reports whether traffic is currently carried over the :443 TLS tunnel,
+	// in which case stale handshakes must NOT trigger server UDP port rotation (state=down).
+	IsTLS443Active  func() bool
 	OnEvent         func(res LookupResult, err error)
 	Logf            func(level, msg string)
 }
@@ -325,6 +328,11 @@ func (c *RendezvousClient) RunMonitor(ctx context.Context, cb MonitorCallbacks) 
 					unhealthyCount = 0
 					continue
 				}
+			}
+
+			if cb.IsTLS443Active != nil && cb.IsTLS443Active() {
+				// While on :443 TLS tunnel, never send state=down to rotate the server's UDP port.
+				continue
 			}
 
 			if !nextAttempt.IsZero() && now.Before(nextAttempt) {

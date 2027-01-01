@@ -152,12 +152,16 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 }
 
 // ReadBinary reads the next binary WebSocket message, transparently handling Ping/Pong/Close
-// control frames and RFC 6455 message fragmentation.
-func (c *WSConn) ReadBinary() ([]byte, error) {
+// control frames and RFC 6455 message fragmentation. If readTimeout > 0, the underlying read
+// deadline is refreshed before every frame (including Ping/Pong) so idle keepalives never expire.
+func (c *WSConn) ReadBinaryWithTimeout(readTimeout time.Duration) ([]byte, error) {
 	var assembled []byte
 	inFrag := false
 
 	for {
+		if readTimeout > 0 {
+			_ = c.raw.SetReadDeadline(time.Now().Add(readTimeout))
+		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return nil, err
@@ -241,4 +245,9 @@ func (c *WSConn) ReadBinary() ([]byte, error) {
 			return nil, fmt.Errorf("unsupported websocket opcode 0x%x", opcode)
 		}
 	}
+}
+
+// ReadBinary reads the next binary WebSocket message without modifying the connection deadline.
+func (c *WSConn) ReadBinary() ([]byte, error) {
+	return c.ReadBinaryWithTimeout(0)
 }

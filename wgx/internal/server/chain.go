@@ -161,20 +161,34 @@ func NewChainedTunnelBackend(opts ChainedOptions) (*ChainedTunnelBackend, error)
 	}
 
 	// Pre-resolve Hop 2 rendezvous IPv4 so Hop 1 -> Hop 2 rendezvous never deadlocks on DNS issues.
+	// When Hop 2's Endpoint is already an IPv4 literal while RendezvousURL uses a domain (TLS SNI/ACME),
+	// reuse the endpoint IP directly with zero blocking DNS lookup.
 	var rvDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	var rvTargetIP netip.Addr
+	epTrim := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(profile.Endpoint), "]"), "[")
+	if epLiteral, epErr := netip.ParseAddr(epTrim); epErr == nil && epLiteral.Unmap().Is4() {
+		rvTargetIP = epLiteral.Unmap()
+	}
 	if parsedRV, uErr := url.Parse(profile.RendezvousURL); uErr == nil && parsedRV.Hostname() != "" {
-		rCtx, rCancel := context.WithTimeout(context.Background(), 4*time.Second)
-		rvIP, rErr := resolveUpstreamIPv4(rCtx, parsedRV.Hostname())
-		rCancel()
-		if rErr == nil && rvIP.IsValid() {
-			d := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
-			rvDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				_, port, sErr := net.SplitHostPort(addr)
-				if sErr != nil {
-					return d.DialContext(ctx, network, addr)
-				}
-				return d.DialContext(ctx, "tcp4", net.JoinHostPort(rvIP.String(), port))
+		rvHost := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(parsedRV.Hostname()), "]"), "[")
+		if rvLiteral, lErr := netip.ParseAddr(rvHost); lErr == nil && rvLiteral.Unmap().Is4() {
+			rvTargetIP = rvLiteral.Unmap()
+		} else if !rvTargetIP.IsValid() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if rvIP, rErr := resolveUpstreamIPv4(rCtx, rvHost); rErr == nil && rvIP.IsValid() {
+				rvTargetIP = rvIP
 			}
+			rCancel()
+		}
+	}
+	if rvTargetIP.IsValid() {
+		d := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+		rvDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, sErr := net.SplitHostPort(addr)
+			if sErr != nil {
+				return d.DialContext(ctx, network, addr)
+			}
+			return d.DialContext(ctx, "tcp4", net.JoinHostPort(rvTargetIP.String(), port))
 		}
 	}
 
