@@ -96,8 +96,8 @@ flowchart LR
 ## 5-Minute Quickstart (Release Installers)
 
 Download the installers from [GitHub Releases](https://github.com/wzc20090621-gif/wgx/releases) and verify against `SHA256SUMS.txt`:
-- **Windows Client (Recommended)**: `WGX-Client-Setup-v1.3.0-amd64.exe` (native GUI setup, no PowerShell required, standard Apps & Features uninstaller)
-- **Windows Server (Recommended)**: `WGX-Server-Setup-v1.3.0-amd64.exe` (native GUI setup with Endpoint/Port wizard and standard uninstaller)
+- **Windows Client (Recommended)**: `WGX-Client-Setup-v1.3.1-amd64.exe` (native GUI setup, no PowerShell required, standard Apps & Features uninstaller)
+- **Windows Server (Recommended)**: `WGX-Server-Setup-v1.3.1-amd64.exe` (native GUI setup with Endpoint/Port wizard and standard uninstaller)
 - **Android Client**: `wgx-android-debug.apk`
 - Portable archive / scripts: `wgx-windows-bundle-amd64.zip`
 
@@ -107,7 +107,7 @@ Download the installers from [GitHub Releases](https://github.com/wzc20090621-gi
 
 Allow **TCP `443`** and **UDP `22000–22999`** in your firewall/security group:
 
-- **Option A (Recommended GUI Installer)**: Run **`WGX-Server-Setup-v1.3.0-amd64.exe`**, enter your Public Endpoint and Rendezvous Port (`443` default, or `8443` for side-by-side), and complete the wizard. Silent deploy: `/S /ENDPOINT=203.0.113.10 /PORT=443`.
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Server-Setup-v1.3.1-amd64.exe`**, enter your Public Endpoint and Rendezvous Port (`443` default, or `8443` for side-by-side), and complete the wizard. Silent deploy: `/S /ENDPOINT=203.0.113.10 /PORT=443`.
 - **Option B (Portable PowerShell Script)**: Extract `wgx-windows-bundle-amd64.zip` and run in **Administrator PowerShell**:
 
 ```powershell
@@ -119,7 +119,7 @@ Open `http://127.0.0.1:19090` on the server, sign in with the printed `Admin Tok
 
 ### 2. Windows Client & Pure-GUI Tray (`WGX-Client-Setup` / `wgx-client.exe`)
 
-- **Option A (Recommended GUI Installer)**: Run **`WGX-Client-Setup-v1.3.0-amd64.exe`** (no PowerShell needed; supports silent install `/S` and `/NOAUTOSTART`).
+- **Option A (Recommended GUI Installer)**: Run **`WGX-Client-Setup-v1.3.1-amd64.exe`** (no PowerShell needed; supports silent install `/S` and `/NOAUTOSTART`).
 - **Option B (Portable PowerShell Script)**: Run in **Administrator PowerShell**:
 
 ```powershell
@@ -142,7 +142,7 @@ Install `wgx-android-debug.apk` (`dev.wgx.android`), open **WGX VPN**, tap **扫
 
 ### 4. (Optional) Two-Hop / Multi-Hop Chaining in 30 Seconds
 
-The same `WGX-Server-Setup-v1.3.0-amd64.exe` supports **single-hop, two-hop, or N-hop chains** (`Client ↔ Hop 1 ↔ Hop 2 [↔ Hop 3...] ↔ Internet`) with **zero changes to Windows or Android clients**:
+The same `WGX-Server-Setup-v1.3.1-amd64.exe` supports **single-hop, two-hop, or N-hop chains** (`Client ↔ Hop 1 ↔ Hop 2 [↔ Hop 3...] ↔ Internet`) with **zero changes to Windows or Android clients**:
 
 1. **Final Exit Server**: Keep direct mode, create a peer (e.g., `hop1-relay`) in Web UI **2. 设备管理**, and copy its `wgx://v1/...` URI.
 2. **Relay Server(s)**: Open `http://127.0.0.1:19090` → **5. 二跳级联** → paste the next hop's `wgx://v1/...` URI and enable chaining (or run `wgx-server.exe upstream-import -uri "wgx://v1/..." -enable`).
